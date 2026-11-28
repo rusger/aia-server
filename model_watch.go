@@ -564,13 +564,55 @@ func modelWatchAlarms(before, after modelWatchStats) []string {
 			out = append(out, fmt.Sprintf("highlights без единой карточки %.1f %% ответов (было %.1f %%)", az*100, bz*100))
 		}
 	}
-	if before.okCalls() > 0 && after.okCalls() > 0 {
-		bc, ac := before.avg(before.cost, before.okCalls()), after.avg(after.cost, after.okCalls())
-		if ac > bc {
-			out = append(out, fmt.Sprintf("цена вызова $%.5f (было $%.5f)", ac, bc))
-		}
-	}
+	// Price is judged on the daily total across all watched call types
+	// (modelWatchReport), not per type — coordinator 28.11 18:12: claim_audit
+	// costs more per call while highlights costs less.
 	return out
+}
+
+// modelWatchCallsPerDay: how many calls of this type the app makes a day,
+// from api_calls over the 7 days before the switch (any model).
+func modelWatchCallsPerDay(db *sql.DB, tag, switched string) (float64, error) {
+	var n int
+	err := db.QueryRow(`SELECT count(*) FROM api_calls WHERE (client_tag = ? OR (client_tag = '' AND call_type = ?))
+		AND created_at >= datetime(?, '-7 days') AND created_at < ?`, tag, tag, switched, switched).Scan(&n)
+	return float64(n) / 7, err
+}
+
+// modelWatchSwitchedAt: the first call of the replacement for this type.
+func modelWatchSwitchedAt(db *sql.DB, tag, client, upstream string) (string, bool, error) {
+	var sw sql.NullString
+	err := db.QueryRow(`SELECT min(created_at) FROM model_watch_events WHERE tag = ?
+		AND client_model = ? AND upstream_model = ?`, tag, client, upstream).Scan(&sw)
+	return sw.String, sw.Valid, err
+}
+
+// modelWatchZeroClaimsLine: claim_audit replies with no claims at all (the
+// guard then checks nothing) — completion under 20 tokens in api_calls, the
+// old model 7 days before the switch vs the replacement in the window after
+// it (coordinator 28.11 18:12). Shown without an alarm.
+func modelWatchZeroClaimsLine(db *sql.DB, client, upstream string, hours int) (string, error) {
+	sw, ok, err := modelWatchSwitchedAt(db, "claim_audit", client, upstream)
+	if err != nil || !ok {
+		return "", err
+	}
+	count := func(model, where string, args ...interface{}) (tiny, all int, err error) {
+		q := `SELECT coalesce(sum(completion_tokens < 20), 0), count(*) FROM api_calls
+			WHERE call_type = 'claim_audit' AND model = ? AND ` + where
+		err = db.QueryRow(q, append([]interface{}{model}, args...)...).Scan(&tiny, &all)
+		return
+	}
+	bt, ba, err := count(client, "created_at >= datetime(?, '-7 days') AND created_at < ?", sw, sw)
+	if err != nil {
+		return "", err
+	}
+	at, aa, err := count(upstream, fmt.Sprintf("created_at >= ? AND created_at >= datetime('now', '-%d hours')", hours), sw)
+	if err != nil {
+		return "", err
+	}
+	pct := func(t, a int) float64 { return 100 * float64(t) / float64(max(a, 1)) }
+	return fmt.Sprintf("         ответов с 0 утверждений (короче 20 токенов): до %d из %d (%.1f %%), после %d из %d (%.1f %%)\n",
+		bt, ba, pct(bt, ba), at, aa, pct(at, aa)), nil
 }
 
 // modelWatchFirstDay: the replacement's stats over its first 24 h for this
@@ -775,6 +817,8 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "A270 сторож моделей: «после» = последние %d ч на новой модели, «до» = старая модель за 7 дней\n", hours)
 	alarm := false
+	var dayBefore, dayAfter float64 // $ a day at the app's own volume, all watched types
+	dayTypes, dayThin := 0, false
 	line := func(name string, s modelWatchStats) {
 		fmt.Fprintf(&sb, "  %-6s вызовов %d, ошибок %d, пустых %d, JSON не разобран %d/%d, элементов на ответ %.1f, токены %.0f→%.0f, цена вызова $%.5f\n",
 			name, s.calls, s.fails, s.empty, s.jsonBad, s.jsonChecked, s.avg(s.items, s.itemsN),
@@ -807,6 +851,29 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 			} else if gl != "" {
 				sb.WriteString(gl)
 			}
+			if zl, err := modelWatchZeroClaimsLine(db, k.client, upstreams[k], hours); err != nil {
+				return "", false, err
+			} else if zl != "" {
+				sb.WriteString(zl)
+			}
+		}
+		if b.okCalls() > 0 && a.okCalls() > 0 {
+			sw, ok, err := modelWatchSwitchedAt(db, k.tag, k.client, upstreams[k])
+			if err != nil {
+				return "", false, err
+			}
+			if ok {
+				perDay, err := modelWatchCallsPerDay(db, k.tag, sw)
+				if err != nil {
+					return "", false, err
+				}
+				dayBefore += b.avg(b.cost, b.okCalls()) * perDay
+				dayAfter += a.avg(a.cost, a.okCalls()) * perDay
+				dayTypes++
+				if a.calls < modelWatchMinCalls {
+					dayThin = true
+				}
+			}
 		}
 		if a.calls < modelWatchMinCalls {
 			fmt.Fprintf(&sb, "  мало данных (< %d вызовов) — пороги не применяются\n", modelWatchMinCalls)
@@ -835,6 +902,18 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 					fmt.Fprintf(&sb, "ТРЕВОГА A270 %s: дословных предложений highlights %.0f %% (первые сутки новой модели %.0f %%)\n", k.tag, fa*100, fb*100)
 				}
 			}
+		}
+	}
+	if dayTypes > 0 {
+		// Price alarm only on the total (coordinator 28.11 18:12); per-call
+		// prices above stay for reference.
+		fmt.Fprintf(&sb, "сумма в сутки по %d типам (цена вызова × вызовов в сутки за 7 дней): до $%.4f, после $%.4f\n",
+			dayTypes, dayBefore, dayAfter)
+		if dayThin {
+			fmt.Fprintf(&sb, "  мало данных по одному из типов — порог суммы не применяется\n")
+		} else if dayAfter > dayBefore {
+			alarm = true
+			fmt.Fprintf(&sb, "ТРЕВОГА A270 цена: сумма в сутки $%.4f (было $%.4f)\n", dayAfter, dayBefore)
 		}
 	}
 	if !alarm {

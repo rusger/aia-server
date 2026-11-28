@@ -116,7 +116,9 @@ func TestModelWatchAlarms(t *testing.T) {
 	check("json", func(s *modelWatchStats) { s.jsonBad = 4 }, "неразобранный JSON")
 	check("items down 22/31", func(s *modelWatchStats) { s.items = 99 * 2.0 }, "элементов на ответ")
 	check("items up", func(s *modelWatchStats) { s.items = 99 * 5.0 }, "элементов на ответ")
-	check("price", func(s *modelWatchStats) { s.cost = 100 * 0.0009 }, "цена вызова")
+	if a := modelWatchAlarms(base, func() modelWatchStats { s := quiet; s.cost = 100 * 0.0009; return s }()); len(a) != 0 {
+		t.Fatalf("price per type is not an alarm any more (daily total is): %v", a)
+	}
 	few := quiet
 	few.calls, few.fails = 3, 3
 	if a := modelWatchAlarms(base, few); len(a) != 0 {
@@ -422,6 +424,66 @@ func TestModelWatchGroundingLine(t *testing.T) {
 	add("grounding_fix", "-9 days") // outside the 7-day base
 	line, err := modelWatchGroundingLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
 	if err != nil || !strings.Contains(line, "до 0.20 (2/10 за 7 дней), после 0.75 (3/4)") {
+		t.Fatalf("line=%q err=%v", line, err)
+	}
+}
+
+func seedDayCost(t *testing.T, tags []string) {
+	t.Helper()
+	old := map[string]string{"claim_audit": "gpt-4o-mini", "highlights": "gpt-4.1-mini"}
+	tok := map[string][2]int{"claim_audit": {2000, 600}, "highlights": {2300, 350}}
+	luna := map[string][2]int{"claim_audit": {3000, 1000}, "highlights": {2300, 300}}
+	for _, tag := range tags {
+		for i := 0; i < 14; i++ { // 2 a day over the 7 days before the switch
+			analyticsDB.Exec(`INSERT INTO api_calls (device_id, call_type, model, created_at, prompt_tokens, completion_tokens, cached_tokens, client_tag)
+				VALUES ('d', ?, ?, datetime('now', '-3 days'), ?, ?, 0, '')`, tag, old[tag], tok[tag][0], tok[tag][1])
+		}
+		for i := 0; i < 6; i++ {
+			analyticsDB.Exec(`INSERT INTO model_watch_events (created_at, tag, client_model, upstream_model, status, json_ok, items, prompt_tokens, completion_tokens, cached_tokens)
+				VALUES (datetime('now', '-1 hours'), ?, ?, 'gpt-6-luna', 'ok', 1, 5, ?, ?, 0)`, tag, old[tag], luna[tag][0], luna[tag][1])
+		}
+	}
+}
+
+func TestModelWatchDailyCostAcrossTypes(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	seedDayCost(t, []string{"claim_audit", "highlights"})
+	text, alarm, err := modelWatchReport(analyticsDB, 24)
+	// claim_audit costs more per call (0.00066 → 0.000875), highlights less
+	// (0.00148 → 0.0004375); at 2 calls a day each the total is lower.
+	if err != nil || alarm || !strings.Contains(text, "сумма в сутки по 2 типам") ||
+		!strings.Contains(text, "до $0.0043, после $0.0026") || strings.Contains(text, "ТРЕВОГА") {
+		t.Fatalf("alarm=%v err=%v\n%s", alarm, err, text)
+	}
+}
+
+func TestModelWatchDailyCostAlarm(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	seedDayCost(t, []string{"claim_audit"})
+	text, alarm, _ := modelWatchReport(analyticsDB, 24)
+	if !alarm || !strings.Contains(text, "ТРЕВОГА A270 цена: сумма в сутки $0.0018 (было $0.0013)") {
+		t.Fatalf("a dearer total must alarm:\n%s", text)
+	}
+}
+
+func TestModelWatchZeroClaimsLine(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	analyticsDB.Exec(`INSERT INTO model_watch_events (created_at, tag, client_model, upstream_model, status)
+		VALUES (datetime('now','-3 hours'),'claim_audit','gpt-4o-mini','gpt-6-luna','ok')`)
+	add := func(model, age string, ct int) {
+		analyticsDB.Exec(`INSERT INTO api_calls (device_id, call_type, model, created_at, completion_tokens) VALUES ('d','claim_audit',?,datetime('now',?),?)`, model, age, ct)
+	}
+	for i := 0; i < 19; i++ {
+		add("gpt-4o-mini", "-2 days", 600)
+	}
+	add("gpt-4o-mini", "-2 days", 7)
+	add("gpt-6-luna", "-1 hours", 7)
+	add("gpt-6-luna", "-1 hours", 900)
+	line, err := modelWatchZeroClaimsLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
+	if err != nil || !strings.Contains(line, "до 1 из 20 (5.0 %), после 1 из 2 (50.0 %)") {
 		t.Fatalf("line=%q err=%v", line, err)
 	}
 }
