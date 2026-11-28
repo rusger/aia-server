@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.astrolytix.ai-journals-weekly</string>
+  <!-- A88 шаг 7: воскресенье 03:30 по Маку (Берлин) = 02:30 UTC — после B1 rahu 02:15 UTC, до пререндера радио 04:10.
+       VACUUM: добавить <string>--vacuum</string> вторым аргументом (только по слову координатора). -->
+  <key>ProgramArguments</key>
+  <array><string>/Users/ruslangerasimov/aia/aia-server/tools/ai_journals_weekly.sh</string></array>
+  <key>WorkingDirectory</key><string>/Users/ruslangerasimov/aia/aia-server</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>AIA_ARCHIVE_VOLUME</key><string>/Volumes/WD3</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>
+  <key>StandardOutPath</key><string>/Users/ruslangerasimov/aia/logs/ai-journals-weekly.launchd.log</string>
+  <key>StandardErrorPath</key><string>/Users/ruslangerasimov/aia/logs/ai-journals-weekly.launchd.log</string>
+</dict>
+</plist>
