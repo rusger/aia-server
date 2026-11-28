@@ -33,6 +33,11 @@ import (
 
 var modelWatchOld = map[string]bool{"gpt-4o-mini": true, "gpt-4.1-mini": true, "gpt-4.1": true}
 
+// modelWatchTags: the call types switched on 28.11.2026. The main answer and
+// the judge moved to gpt-6-luna on 18.11 (A118); watching them here would
+// compare them with untagged highlights of old builds — a false baseline.
+var modelWatchTags = map[string]bool{"claim_audit": true, "highlights": true, "marathon_report": true}
+
 const (
 	modelWatchSamples      = 3
 	modelWatchInputBytes   = 2048
@@ -67,6 +72,9 @@ func modelWatchStart(clientModel, upstreamModel, callType, rawCallType string, m
 	tag := strings.TrimSpace(rawCallType)
 	if tag == "" {
 		tag = callType
+	}
+	if !modelWatchTags[tag] {
+		return nil
 	}
 	input := ""
 	for i := len(messages) - 1; i >= 0; i-- {
@@ -387,6 +395,13 @@ func runModelWatchCLI(args []string) {
 }
 
 func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
+	var tables int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='model_watch_events'`).Scan(&tables); err != nil {
+		return "", false, err
+	}
+	if tables == 0 {
+		return "A270 сторож моделей: вызовов старых моделей ещё не было\nтревог нет\n", false, nil
+	}
 	rows, err := db.Query(`SELECT tag, client_model, upstream_model, status, json_ok, items,
 		prompt_tokens, completion_tokens, cached_tokens,
 		created_at >= datetime('now', ?) AS recent
@@ -404,6 +419,9 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 		if err := rows.Scan(&r.tag, &r.client, &r.upstream, &r.status, &r.jsonOK, &r.items,
 			&r.pt, &r.ct, &r.cached, &recent); err != nil {
 			return "", false, err
+		}
+		if !modelWatchTags[r.tag] {
+			continue // rows written before the scope fix (main answer)
 		}
 		k := key{r.tag, r.client}
 		if r.upstream == r.client {

@@ -195,3 +195,38 @@ func TestDirectCallsUseReplacementModel(t *testing.T) {
 		t.Fatal("old family must not get reasoning_effort")
 	}
 }
+
+func TestModelWatchScope(t *testing.T) {
+	if modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "chatgpt", "", nil) != nil {
+		t.Fatal("the main answer (switched 18.11) must not be watched")
+	}
+	for _, tag := range []string{"claim_audit", "highlights", "marathon_report"} {
+		if modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "chatgpt", tag, nil) == nil {
+			t.Fatalf("%s must be watched", tag)
+		}
+	}
+	if modelWatchStart("gpt-4o-mini", "gpt-4o-mini", "claim_audit", "", nil) == nil {
+		t.Fatal("untagged claim_audit (old builds) must be watched")
+	}
+}
+
+func TestModelWatchReportWithoutTable(t *testing.T) {
+	setupModelWatchDB(t)
+	text, alarm, err := modelWatchReport(analyticsDB, 24)
+	if err != nil || alarm || !strings.Contains(text, "ещё не было") {
+		t.Fatalf("alarm=%v err=%v %q", alarm, err, text)
+	}
+}
+
+func TestModelWatchReportIgnoresOutOfScopeRows(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	for i := 0; i < 6; i++ {
+		analyticsDB.Exec(`INSERT INTO model_watch_events (tag, client_model, upstream_model, status, prompt_tokens, completion_tokens)
+			VALUES ('chatgpt','gpt-4.1-mini','gpt-6-luna','ok',8664,2434)`)
+	}
+	text, alarm, _ := modelWatchReport(analyticsDB, 24)
+	if alarm || strings.Contains(text, "chatgpt") {
+		t.Fatalf("out-of-scope rows reported:\n%s", text)
+	}
+}
