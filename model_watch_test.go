@@ -365,3 +365,63 @@ func TestModelWatchFirstDayNotReadyWhileOverlapping(t *testing.T) {
 		t.Fatalf("first day overlaps the window:\n%s", text)
 	}
 }
+
+func TestModelWatchProblemSamplesAndCap(t *testing.T) {
+	setupModelWatchDB(t)
+	msgs := []map[string]string{{"role": "user", "content": "in"}}
+	call := func(content string) {
+		modelWatchStart("gpt-4o-mini", "gpt-6-luna", "claim_audit", "claim_audit", msgs).done("ok", content, 10, 10, 0)
+	}
+	for i := 0; i < 4; i++ {
+		call(`{"claims":[1]}`) // good: only the first 3 are kept
+	}
+	for i := 0; i < 25; i++ {
+		call(`{"claims":[{"type":"position","quote":"cut`) // cut at the token limit
+	}
+	waitRows(t, 29)
+	time.Sleep(300 * time.Millisecond)
+	normal, _ := filepath.Glob(filepath.Join(modelWatchDir, "claim_audit__gpt-6-luna__[0-9]*.json"))
+	problems, _ := filepath.Glob(filepath.Join(modelWatchDir, "claim_audit__gpt-6-luna__problem-*.json"))
+	if len(normal) != 3 || len(problems) != modelWatchProblemCap {
+		t.Fatalf("normal=%d problems=%d", len(normal), len(problems))
+	}
+}
+
+func TestModelWatchDirCap(t *testing.T) {
+	setupModelWatchDB(t)
+	big := make([]byte, modelWatchDirCapBytes)
+	os.WriteFile(filepath.Join(modelWatchDir, "filler.json"), big, 0o644)
+	modelWatchStart("gpt-4o-mini", "gpt-6-luna", "claim_audit", "claim_audit", nil).done("ok", `{"claims":[]}`, 1, 1, 0)
+	waitRows(t, 1)
+	time.Sleep(200 * time.Millisecond)
+	if files, _ := filepath.Glob(filepath.Join(modelWatchDir, "claim_audit__*.json")); len(files) != 0 {
+		t.Fatalf("over the 2 MB cap a sample was still written: %v", files)
+	}
+}
+
+func TestModelWatchGroundingLine(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	add := func(ct, age string) {
+		analyticsDB.Exec(`INSERT INTO api_calls (device_id, call_type, model, created_at) VALUES ('d', ?, 'm', datetime('now', ?))`, ct, age)
+	}
+	analyticsDB.Exec(`INSERT INTO model_watch_events (created_at, tag, client_model, upstream_model, status)
+		VALUES (datetime('now','-3 hours'),'claim_audit','gpt-4o-mini','gpt-6-luna','ok')`)
+	for i := 0; i < 10; i++ {
+		add("claim_audit", "-2 days")
+	}
+	for i := 0; i < 2; i++ {
+		add("grounding_fix", "-2 days")
+	}
+	for i := 0; i < 4; i++ {
+		add("claim_audit", "-1 hours")
+	}
+	for i := 0; i < 3; i++ {
+		add("grounding_fix", "-1 hours")
+	}
+	add("grounding_fix", "-9 days") // outside the 7-day base
+	line, err := modelWatchGroundingLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
+	if err != nil || !strings.Contains(line, "до 0.20 (2/10 за 7 дней), после 0.75 (3/4)") {
+		t.Fatalf("line=%q err=%v", line, err)
+	}
+}

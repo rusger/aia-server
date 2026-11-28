@@ -45,8 +45,10 @@ var modelWatchTags = map[string]bool{"claim_audit": true, "highlights": true, "m
 
 const (
 	modelWatchSamples      = 3
+	modelWatchProblemCap   = 20      // problem replies kept per (tag, upstream model)
+	modelWatchDirCapBytes  = 2 << 20 // the whole sample directory (coordinator 28.11: ≤ 2 MB)
 	modelWatchInputBytes   = 65536
-	modelWatchReplyBytes   = 8192
+	modelWatchReplyBytes   = 32768
 	modelWatchKeepDays     = 14
 	modelWatchMinCalls     = 5    // fewer calls than this → ratios are not judged
 	modelWatchMinVerbatim  = 10   // sentences per side before the verbatim share is judged
@@ -370,6 +372,18 @@ func utf16Len(s string) int {
 
 var modelWatchUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
+// modelWatchDirBytes: total size of the sample files.
+func modelWatchDirBytes() int64 {
+	files, _ := filepath.Glob(filepath.Join(modelWatchDir, "*.json"))
+	var n int64
+	for _, f := range files {
+		if st, err := os.Stat(f); err == nil {
+			n += st.Size()
+		}
+	}
+	return n
+}
+
 func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbChecked, vbFound, vbShown, pt, ct int) {
 	modelWatchSampleMu.Lock()
 	defer modelWatchSampleMu.Unlock()
@@ -378,8 +392,22 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		log.Printf("⚠️ model_watch sample dir: %v", err)
 		return
 	}
-	existing, _ := filepath.Glob(filepath.Join(modelWatchDir, prefix+"*.json"))
-	if len(existing) >= modelWatchSamples {
+	// First 3 replies per (tag, model), plus every PROBLEM reply — JSON the
+	// app cannot parse (cut at the token limit, garbage) or an empty one — up
+	// to modelWatchProblemCap (coordinator 28.11 17:19). The directory never
+	// grows past modelWatchDirCapBytes.
+	problem := status == "empty" || jsonOK == 0
+	pattern, kind := prefix+"[0-9]*.json", "sample"
+	limit := modelWatchSamples
+	if existing, _ := filepath.Glob(filepath.Join(modelWatchDir, pattern)); problem && len(existing) >= modelWatchSamples {
+		pattern, kind, limit = prefix+"problem-*.json", "problem", modelWatchProblemCap
+	}
+	existing, _ := filepath.Glob(filepath.Join(modelWatchDir, pattern))
+	if len(existing) >= limit {
+		return
+	}
+	if used := modelWatchDirBytes(); used >= modelWatchDirCapBytes {
+		log.Printf("⚠️ A270 sample skipped: %s is at %d bytes (cap %d)", modelWatchDir, used, modelWatchDirCapBytes)
 		return
 	}
 	sample := map[string]interface{}{
@@ -399,12 +427,20 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		"reply":             clampBytes(content, modelWatchReplyBytes),
 	}
 	b, _ := json.MarshalIndent(sample, "", "  ")
-	name := filepath.Join(modelWatchDir, prefix+strconv.FormatInt(time.Now().UnixNano(), 10)+".json")
+	stem := strconv.FormatInt(time.Now().UnixNano(), 10)
+	if kind == "problem" {
+		stem = "problem-" + stem
+	}
+	name := filepath.Join(modelWatchDir, prefix+stem+".json")
+	if used := modelWatchDirBytes(); used+int64(len(b)) > modelWatchDirCapBytes {
+		log.Printf("⚠️ A270 sample skipped: %s would pass %d bytes", modelWatchDir, modelWatchDirCapBytes)
+		return
+	}
 	if err := os.WriteFile(name, b, 0o644); err != nil {
 		log.Printf("⚠️ model_watch sample: %v", err)
 		return
 	}
-	log.Printf("🔎 A270 sample %d/%d: %s", len(existing)+1, modelWatchSamples, name)
+	log.Printf("🔎 A270 %s %d/%d: %s", kind, len(existing)+1, limit, name)
 }
 
 // ---- report -------------------------------------------------------------
@@ -571,6 +607,51 @@ func modelWatchFirstDay(db *sql.DB, tag, client, upstream string, hours int) (mo
 	return st, true, rows.Err()
 }
 
+// modelWatchGroundingLine: paid grounding_fix rounds per claim_audit call
+// (api_calls) — 7 days before the first replacement call vs the report window
+// after it (coordinator 28.11 17:19: more claims may mean more paid fixes).
+// grounding_fix rows carry no link to the audit that caused them, so this is
+// a ratio of counts, shown without an alarm.
+func modelWatchGroundingLine(db *sql.DB, client, upstream string, hours int) (string, error) {
+	var sw sql.NullString
+	if err := db.QueryRow(`SELECT min(created_at) FROM model_watch_events WHERE tag = 'claim_audit'
+		AND client_model = ? AND upstream_model = ?`, client, upstream).Scan(&sw); err != nil || !sw.Valid {
+		return "", err
+	}
+	count := func(ct, where string, args ...interface{}) (int, error) {
+		var n int
+		err := db.QueryRow(`SELECT count(*) FROM api_calls WHERE call_type = ? AND `+where,
+			append([]interface{}{ct}, args...)...).Scan(&n)
+		return n, err
+	}
+	beforeW := "created_at >= datetime(?, '-7 days') AND created_at < ?"
+	afterW := fmt.Sprintf("created_at >= ? AND created_at >= datetime('now', '-%d hours')", hours)
+	bf, err := count("grounding_fix", beforeW, sw.String, sw.String)
+	if err != nil {
+		return "", err
+	}
+	ba, err := count("claim_audit", beforeW, sw.String, sw.String)
+	if err != nil {
+		return "", err
+	}
+	af, err := count("grounding_fix", afterW, sw.String)
+	if err != nil {
+		return "", err
+	}
+	aa, err := count("claim_audit", afterW, sw.String)
+	if err != nil {
+		return "", err
+	}
+	ratio := func(f, a int) string {
+		if a == 0 {
+			return "—"
+		}
+		return fmt.Sprintf("%.2f", float64(f)/float64(a))
+	}
+	return fmt.Sprintf("         grounding_fix на один claim_audit: до %s (%d/%d за 7 дней), после %s (%d/%d)\n",
+		ratio(bf, ba), bf, ba, ratio(af, aa), af, aa), nil
+}
+
 // runModelWatchCLI: astrolog_api a270-watch [hours]. "after" = calls served
 // by a replacement model in the last [hours] (default 24); "before" = calls
 // served by the old model itself in the last 7 days, from model_watch_events
@@ -720,6 +801,13 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 			continue
 		}
 		line("после", *a)
+		if k.tag == "claim_audit" {
+			if gl, err := modelWatchGroundingLine(db, k.client, upstreams[k], hours); err != nil {
+				return "", false, err
+			} else if gl != "" {
+				sb.WriteString(gl)
+			}
+		}
 		if a.calls < modelWatchMinCalls {
 			fmt.Fprintf(&sb, "  мало данных (< %d вызовов) — пороги не применяются\n", modelWatchMinCalls)
 		}
