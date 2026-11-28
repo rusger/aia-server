@@ -43,6 +43,11 @@ const (
 		"return {\"claims\":[]} only when the text names none of these."
 )
 
+// claimAuditFrameMarker: a whitespace-independent piece of the note — the
+// idempotency check looks for it (the no-system branch stores the note
+// trimmed).
+const claimAuditFrameMarker = "between <reading> and </reading>"
+
 func isClaimAuditCall(callType, rawCallType string) bool {
 	return callType == "claim_audit" || rawCallType == "claim_audit"
 }
@@ -74,7 +79,7 @@ func frameClaimAudit(req map[string]interface{}) bool {
 			c[k] = v
 		}
 		if c["role"] == "system" && !noted {
-			if !strings.Contains(c["content"], claimAuditFrameNote) {
+			if !strings.Contains(c["content"], claimAuditFrameMarker) {
 				c["content"] += claimAuditFrameNote
 			}
 			noted = true

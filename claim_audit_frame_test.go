@@ -96,8 +96,9 @@ func TestClaimAuditFrameSwitch(t *testing.T) {
 func TestClaimAuditFrameWithoutSystemMessage(t *testing.T) {
 	req := map[string]interface{}{"messages": []map[string]string{{"role": "user", "content": "text"}}}
 	frameClaimAudit(req)
+	frameClaimAudit(req) // idempotent on this branch too
 	msgs := req["messages"].([]map[string]string)
-	if len(msgs) != 2 || msgs[0]["role"] != "system" || msgs[1]["content"] != "<reading>\ntext\n</reading>" {
+	if strings.Count(msgs[0]["content"], claimAuditFrameMarker) != 1 || len(msgs) != 2 || msgs[0]["role"] != "system" || msgs[1]["content"] != "<reading>\ntext\n</reading>" {
 		t.Fatalf("%v", msgs)
 	}
 }
