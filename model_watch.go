@@ -103,11 +103,11 @@ func (c *modelWatchCall) done(status, content string, promptTokens, completionTo
 		status = "empty"
 	}
 	jsonOK, items := -1, 0
-	vbChecked, vbFound := -1, 0
+	vbChecked, vbFound, vbShown := -1, 0, 0
 	if status == "ok" {
 		jsonOK, items = modelWatchParse(c.tag, content)
 		if c.tag == "highlights" && jsonOK == 1 {
-			vbChecked, vbFound = modelWatchVerbatim(modelWatchHighlightGroups(content), c.input)
+			vbChecked, vbFound, vbShown = modelWatchVerbatim(modelWatchHighlightGroups(content), c.input)
 		}
 	}
 	go func() {
@@ -115,15 +115,15 @@ func (c *modelWatchCall) done(status, content string, promptTokens, completionTo
 			return
 		}
 		if _, err := analyticsDB.Exec(`INSERT INTO model_watch_events
-			(tag, client_model, upstream_model, status, json_ok, items, content_len, prompt_tokens, completion_tokens, cached_tokens, vb_checked, vb_found)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(tag, client_model, upstream_model, status, json_ok, items, content_len, prompt_tokens, completion_tokens, cached_tokens, vb_checked, vb_found, vb_shown)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			c.tag, c.clientModel, c.upstreamModel, status, jsonOK, items, len(content),
-			promptTokens, completionTokens, cachedTokens, vbChecked, vbFound); err != nil {
+			promptTokens, completionTokens, cachedTokens, vbChecked, vbFound, vbShown); err != nil {
 			log.Printf("⚠️ model_watch insert: %v", err)
 		}
 		modelWatchPrune()
 		if status == "ok" || status == "empty" {
-			c.writeSample(status, content, jsonOK, items, vbChecked, vbFound, promptTokens, completionTokens)
+			c.writeSample(status, content, jsonOK, items, vbChecked, vbFound, vbShown, promptTokens, completionTokens)
 		}
 	}()
 }
@@ -151,7 +151,7 @@ func ensureModelWatchTable() error {
 			return
 		}
 		// Added 28.11 after the first deploy: schema-only ALTER, repeat-safe.
-		for _, col := range []string{"vb_checked INTEGER DEFAULT -1", "vb_found INTEGER DEFAULT 0"} {
+		for _, col := range []string{"vb_checked INTEGER DEFAULT -1", "vb_found INTEGER DEFAULT 0", "vb_shown INTEGER DEFAULT 0"} {
 			if _, err := analyticsDB.Exec(`ALTER TABLE model_watch_events ADD COLUMN ` + col); err != nil &&
 				!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				log.Printf("⚠️ model_watch_events %s: %v", col, err)
@@ -319,31 +319,41 @@ func modelWatchNorm(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// modelWatchVerbatim mirrors HighlightsService.verify without its per-group
-// cap: of the candidate sentences the app would consider (normalised length
-// ≥ 20 UTF-16 units, no duplicates), how many occur verbatim in the input.
+// modelWatchVerbatim mirrors HighlightsService.verify: of the candidate
+// sentences the app would consider (normalised length ≥ 20 UTF-16 units, not
+// already shown), how many occur verbatim in the input (found, no cap), and
+// how many cards the app actually shows (shown: verify keeps at most
+// HighlightsService.perGroup = 3 per group and marks only kept ones as seen).
 // The input is the request's user message — the three parts the app sent,
 // each under a "=== PART N ===" line, i.e. the reading's plain text.
-func modelWatchVerbatim(groups [][]string, input string) (checked, found int) {
+const modelWatchPerGroup = 3 // HighlightsService.perGroup (highlights_service.dart:39)
+
+func modelWatchVerbatim(groups [][]string, input string) (checked, found, shown int) {
 	hay := modelWatchNorm(input)
 	seen := map[string]bool{}
 	for i, g := range groups {
 		if i >= 3 {
 			break
 		}
+		kept := 0
 		for _, c := range g {
 			n := modelWatchNorm(c)
 			if utf16Len(n) < 20 || seen[n] {
 				continue
 			}
-			seen[n] = true
 			checked++
-			if strings.Contains(hay, n) {
-				found++
+			if !strings.Contains(hay, n) {
+				continue
+			}
+			found++
+			if kept < modelWatchPerGroup {
+				seen[n] = true
+				kept++
 			}
 		}
+		shown += kept
 	}
-	return checked, found
+	return checked, found, shown
 }
 
 func utf16Len(s string) int {
@@ -360,7 +370,7 @@ func utf16Len(s string) int {
 
 var modelWatchUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
-func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbChecked, vbFound, pt, ct int) {
+func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbChecked, vbFound, vbShown, pt, ct int) {
 	modelWatchSampleMu.Lock()
 	defer modelWatchSampleMu.Unlock()
 	prefix := modelWatchUnsafe.ReplaceAllString(c.tag, "_") + "__" + modelWatchUnsafe.ReplaceAllString(c.upstreamModel, "_") + "__"
@@ -385,6 +395,7 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		"input":             c.input,
 		"verbatim_checked":  vbChecked,
 		"verbatim_found":    vbFound,
+		"cards_shown":       vbShown,
 		"reply":             clampBytes(content, modelWatchReplyBytes),
 	}
 	b, _ := json.MarshalIndent(sample, "", "  ")
@@ -400,7 +411,7 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 
 type modelWatchStats struct {
 	calls, fails, empty, jsonChecked, jsonBad, itemsN int
-	vbCalls, vbChecked, vbFound, vbZero               int // highlights: verbatim sentences
+	vbCalls, vbChecked, vbFound, vbShown, vbZero      int // highlights: verbatim sentences, cards shown
 	items                                             float64
 	cost, prompt, completion                          float64
 }
@@ -429,7 +440,7 @@ func (s modelWatchStats) avg(v float64, n int) float64 {
 type modelWatchRow struct {
 	tag, client, upstream, status string
 	jsonOK, items                 int
-	vbChecked, vbFound            int
+	vbChecked, vbFound, vbShown   int
 	pt, ct, cached                int64
 	before                        bool
 }
@@ -455,7 +466,8 @@ func (s *modelWatchStats) add(r modelWatchRow) {
 		s.vbCalls++
 		s.vbChecked += r.vbChecked
 		s.vbFound += r.vbFound
-		if r.vbFound == 0 {
+		s.vbShown += r.vbShown
+		if r.vbShown == 0 {
 			s.vbZero++ // the app shows no highlight cards for this reading
 		}
 	}
@@ -525,6 +537,40 @@ func modelWatchAlarms(before, after modelWatchStats) []string {
 	return out
 }
 
+// modelWatchFirstDay: the replacement's stats over its first 24 h for this
+// (tag, client model). ok=false while that day still overlaps the report's
+// window (the comparison would be the data against itself).
+func modelWatchFirstDay(db *sql.DB, tag, client, upstream string, hours int) (modelWatchStats, bool, error) {
+	var st modelWatchStats
+	var ready int
+	err := db.QueryRow(`SELECT datetime(min(created_at), '+1 day') <= datetime('now', ?)
+		FROM model_watch_events WHERE tag = ? AND client_model = ? AND upstream_model = ?`,
+		fmt.Sprintf("-%d hours", hours), tag, client, upstream).Scan(&ready)
+	if err != nil || ready != 1 {
+		return st, false, nil
+	}
+	rows, err := db.Query(`SELECT vb_checked, vb_found, vb_shown FROM model_watch_events
+		WHERE tag = ? AND client_model = ? AND upstream_model = ? AND vb_checked >= 0
+		AND created_at < (SELECT datetime(min(created_at), '+1 day') FROM model_watch_events
+		                  WHERE tag = ? AND client_model = ? AND upstream_model = ?)`,
+		tag, client, upstream, tag, client, upstream)
+	if err != nil {
+		return st, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c, f, sh int
+		if err := rows.Scan(&c, &f, &sh); err != nil {
+			return st, false, err
+		}
+		st.vbCalls++
+		st.vbChecked += c
+		st.vbFound += f
+		st.vbShown += sh
+	}
+	return st, true, rows.Err()
+}
+
 // runModelWatchCLI: astrolog_api a270-watch [hours]. "after" = calls served
 // by a replacement model in the last [hours] (default 24); "before" = calls
 // served by the old model itself in the last 7 days, from model_watch_events
@@ -565,9 +611,9 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('model_watch_events') WHERE name='vb_checked'`).Scan(&vbCols); err != nil {
 		return "", false, err
 	}
-	vbSelect := "-1, 0"
+	vbSelect := "-1, 0, 0"
 	if vbCols > 0 {
-		vbSelect = "vb_checked, vb_found"
+		vbSelect = "vb_checked, vb_found, vb_shown"
 	}
 	rows, err := db.Query(`SELECT tag, client_model, upstream_model, status, json_ok, items, `+vbSelect+`,
 		prompt_tokens, completion_tokens, cached_tokens,
@@ -583,7 +629,7 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 	for rows.Next() {
 		var r modelWatchRow
 		var recent int
-		if err := rows.Scan(&r.tag, &r.client, &r.upstream, &r.status, &r.jsonOK, &r.items, &r.vbChecked, &r.vbFound,
+		if err := rows.Scan(&r.tag, &r.client, &r.upstream, &r.status, &r.jsonOK, &r.items, &r.vbChecked, &r.vbFound, &r.vbShown,
 			&r.pt, &r.ct, &r.cached, &recent); err != nil {
 			return "", false, err
 		}
@@ -653,8 +699,9 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 			name, s.calls, s.fails, s.empty, s.jsonBad, s.jsonChecked, s.avg(s.items, s.itemsN),
 			s.avg(s.prompt, s.okCalls()), s.avg(s.completion, s.okCalls()), s.avg(s.cost, s.okCalls()))
 		if s.vbCalls > 0 {
-			fmt.Fprintf(&sb, "         дословно в тексте %d из %d предложений (%.0f %%), без единой карточки %d из %d ответов\n",
-				s.vbFound, s.vbChecked, 100*float64(s.vbFound)/float64(max(s.vbChecked, 1)), s.vbZero, s.vbCalls)
+			fmt.Fprintf(&sb, "         дословно в тексте %d из %d предложений (%.0f %%), показано карточек %.1f на ответ, без единой карточки %d из %d ответов\n",
+				s.vbFound, s.vbChecked, 100*float64(s.vbFound)/float64(max(s.vbChecked, 1)),
+				float64(s.vbShown)/float64(s.vbCalls), s.vbZero, s.vbCalls)
 		}
 	}
 	for _, k := range keys {
@@ -679,6 +726,27 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 		for _, why := range modelWatchAlarms(*b, *a) {
 			alarm = true
 			fmt.Fprintf(&sb, "ТРЕВОГА A270 %s: %s\n", k.tag, why)
+		}
+		// No old-model verbatim baseline exists (coordinator 28.11 17:05:
+		// highlights are not switched back to get one) → compare the last
+		// [hours] with the replacement's own FIRST day, once they no longer
+		// overlap.
+		if b.vbChecked < modelWatchMinVerbatim && a.vbChecked >= modelWatchMinVerbatim {
+			first, ok, err := modelWatchFirstDay(db, k.tag, k.client, upstreams[k], hours)
+			if err != nil {
+				return "", false, err
+			}
+			if !ok {
+				fmt.Fprintf(&sb, "  дословность: базы старой модели нет, база первых суток новой модели ещё не готова\n")
+			} else if first.vbChecked >= modelWatchMinVerbatim {
+				fb := float64(first.vbFound) / float64(first.vbChecked)
+				fa := float64(a.vbFound) / float64(a.vbChecked)
+				fmt.Fprintf(&sb, "  дословность против первых суток новой модели: %.0f %% (первые сутки %.0f %%)\n", fa*100, fb*100)
+				if fa < fb {
+					alarm = true
+					fmt.Fprintf(&sb, "ТРЕВОГА A270 %s: дословных предложений highlights %.0f %% (первые сутки новой модели %.0f %%)\n", k.tag, fa*100, fb*100)
+				}
+			}
 		}
 	}
 	if !alarm {

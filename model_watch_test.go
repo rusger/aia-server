@@ -235,10 +235,18 @@ func TestModelWatchVerbatimMirrorsApp(t *testing.T) {
 	input := "=== PART 1 ===\nТвоя Луна в Раке даёт глубокую «эмоциональную» чуткость.\u00a0Это   редкий дар.\n=== PART 2 ===\n事业整体相对平稳，适合处理既有任务、展示成果、修正文案或推进专业沟通。\n"
 	reply := `{"1":["Твоя Луна в Раке даёт глубокую эмоциональную чуткость.","Твоя Луна в Раке дарит глубокую чуткость к людям.","коротко"],` +
 		`"2":["事业整体相对平稳，适合处理既有任务、展示成果、修正文案或推进专业沟通。","Твоя Луна в Раке даёт глубокую эмоциональную чуткость."],"3":[]}`
-	checked, found := modelWatchVerbatim(modelWatchHighlightGroups(reply), input)
+	checked, found, shown := modelWatchVerbatim(modelWatchHighlightGroups(reply), input)
 	// "коротко" (< 20) skipped, the repeat skipped; quotes and nbsp normalised as in the app.
-	if checked != 3 || found != 2 {
-		t.Fatalf("checked=%d found=%d, want 3/2", checked, found)
+	if checked != 3 || found != 2 || shown != 2 {
+		t.Fatalf("checked=%d found=%d shown=%d, want 3/2/2", checked, found, shown)
+	}
+	// the app keeps at most 3 cards per group
+	many := `{"1":["Солнце в десятом доме даёт заметную карьеру.","Солнце в десятом доме даёт заметную славу.",` +
+		`"Солнце в десятом доме даёт заметный успех.","Солнце в десятом доме даёт заметный рост."],"2":[],"3":[]}`
+	text := "Солнце в десятом доме даёт заметную карьеру. Солнце в десятом доме даёт заметную славу. " +
+		"Солнце в десятом доме даёт заметный успех. Солнце в десятом доме даёт заметный рост."
+	if c, f, s := modelWatchVerbatim(modelWatchHighlightGroups(many), text); c != 4 || f != 4 || s != 3 {
+		t.Fatalf("cap: %d/%d/%d, want 4/4/3", c, f, s)
 	}
 	if g := modelWatchHighlightGroups(`{"a":["x"],"b":[],"c":["y"]}`); len(g) != 3 || g[0][0] != "x" || g[2][0] != "y" {
 		t.Fatalf("fallback keys: %v", g)
@@ -249,7 +257,7 @@ func TestModelWatchVerbatimMirrorsApp(t *testing.T) {
 }
 
 func TestModelWatchVerbatimAlarms(t *testing.T) {
-	base := modelWatchStats{calls: 20, vbCalls: 20, vbChecked: 100, vbFound: 95, vbZero: 0}
+	base := modelWatchStats{calls: 20, vbCalls: 20, vbChecked: 100, vbFound: 95, vbShown: 60, vbZero: 0}
 	same := base
 	if a := modelWatchAlarms(base, same); len(a) != 0 {
 		t.Fatalf("equal shares raised %v", a)
@@ -277,10 +285,10 @@ func TestModelWatchRecordsVerbatimAndFullInput(t *testing.T) {
 	modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "chatgpt", "highlights", msgs).
 		done("ok", `{"1":["Солнце в десятом доме даёт заметную карьеру."],"2":["Выдуманная фраза, которой нет в тексте."],"3":[]}`, 10, 5, 0)
 	waitRows(t, 1)
-	var c, f int
-	analyticsDB.QueryRow(`SELECT vb_checked, vb_found FROM model_watch_events`).Scan(&c, &f)
-	if c != 2 || f != 1 {
-		t.Fatalf("vb %d/%d", c, f)
+	var c, f, sh int
+	analyticsDB.QueryRow(`SELECT vb_checked, vb_found, vb_shown FROM model_watch_events`).Scan(&c, &f, &sh)
+	if c != 2 || f != 1 || sh != 1 {
+		t.Fatalf("vb %d/%d/%d", c, f, sh)
 	}
 	time.Sleep(200 * time.Millisecond)
 	files, _ := filepath.Glob(filepath.Join(modelWatchDir, "highlights__*.json"))
@@ -308,13 +316,52 @@ func TestModelWatchMigratesFirstDeployTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	analyticsDB.QueryRow(`SELECT count(*) FROM pragma_table_info('model_watch_events') WHERE name IN ('vb_checked','vb_found')`).Scan(&n)
-	if n != 2 {
+	analyticsDB.QueryRow(`SELECT count(*) FROM pragma_table_info('model_watch_events') WHERE name IN ('vb_checked','vb_found','vb_shown')`).Scan(&n)
+	if n != 3 {
 		t.Fatalf("migrated columns = %d", n)
 	}
 	var vb int
 	analyticsDB.QueryRow(`SELECT vb_checked FROM model_watch_events`).Scan(&vb)
 	if vb != -1 {
 		t.Fatalf("old rows must read vb_checked=-1, got %d", vb)
+	}
+}
+
+func TestModelWatchFirstDayBaseline(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	ins := func(age string, found int) {
+		analyticsDB.Exec(`INSERT INTO model_watch_events (created_at, tag, client_model, upstream_model, status, json_ok, items, vb_checked, vb_found, vb_shown)
+			VALUES (datetime('now', ?), 'highlights','gpt-4.1-mini','gpt-6-luna','ok',1,10,10,?,3)`, age, found)
+	}
+	for i := 0; i < 6; i++ {
+		ins("-60 hours", 9) // first day of the replacement: 90 %
+	}
+	for i := 0; i < 6; i++ {
+		ins("-2 hours", 9)
+	}
+	text, alarm, err := modelWatchReport(analyticsDB, 24)
+	if err != nil || alarm || !strings.Contains(text, "первые сутки 90 %") {
+		t.Fatalf("equal share: alarm=%v err=%v\n%s", alarm, err, text)
+	}
+	for i := 0; i < 6; i++ {
+		ins("-1 hours", 5)
+	}
+	text, alarm, _ = modelWatchReport(analyticsDB, 24)
+	if !alarm || !strings.Contains(text, "первые сутки новой модели 90 %") {
+		t.Fatalf("lower share must alarm:\n%s", text)
+	}
+}
+
+func TestModelWatchFirstDayNotReadyWhileOverlapping(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	for i := 0; i < 6; i++ {
+		analyticsDB.Exec(`INSERT INTO model_watch_events (tag, client_model, upstream_model, status, json_ok, items, vb_checked, vb_found, vb_shown)
+			VALUES ('highlights','gpt-4.1-mini','gpt-6-luna','ok',1,10,10,5,3)`)
+	}
+	text, alarm, _ := modelWatchReport(analyticsDB, 24)
+	if alarm || !strings.Contains(text, "ещё не готова") {
+		t.Fatalf("first day overlaps the window:\n%s", text)
 	}
 }
