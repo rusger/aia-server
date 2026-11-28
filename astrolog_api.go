@@ -3682,6 +3682,14 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
         return
     }
     meta.FinishReason, _ = firstChoice["finish_reason"].(string)
+    // A270: give the app's validator a position twin for every sign it would
+    // otherwise skip (claim_audit_split.go). Fail-open; any model.
+    if claimAuditSplit && isClaimAuditCall(callType, req.CallType) {
+        modelReply := content
+        var added int
+        content, added = splitClaimAuditReply(content)
+        watch.setSplit(added, modelReply)
+    }
 
     // Extract token usage from response
     var promptTokens, completionTokens, totalTokens, cachedTokens int

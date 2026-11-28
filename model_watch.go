@@ -71,6 +71,9 @@ type modelWatchCall struct {
 	input                           string // last user message, whole (≤64 KB)
 	finishReason                    string
 	framed                          bool        // claim_audit_frame.go applied to this call
+	split                           bool        // claim_audit_split.go ran on the reply
+	splitAdded                      int         // twins it added
+	modelReply                      string      // the reply before the split (sign coverage)
 	usage                           interface{} // the upstream usage object as returned
 }
 
@@ -83,6 +86,14 @@ type modelWatchCall struct {
 func (c *modelWatchCall) setFramed(framed bool) {
 	if c != nil {
 		c.framed = framed
+	}
+}
+
+// setSplit records that claim_audit_split.go ran on this reply (and how many
+// twins it added) — the report compares sign coverage before/after it.
+func (c *modelWatchCall) setSplit(added int, modelReply string) {
+	if c != nil {
+		c.split, c.splitAdded, c.modelReply = true, added, modelReply
 	}
 }
 
@@ -128,8 +139,19 @@ func (c *modelWatchCall) done(status, content string, promptTokens, completionTo
 	}
 	jsonOK, items := -1, 0
 	vbChecked, vbFound, vbShown := -1, 0, 0
+	signsTotal, signsUnchecked := 0, 0
+	if status == "ok" && c.tag == "claim_audit" {
+		model := content
+		if c.split {
+			model = c.modelReply
+		}
+		signsTotal, signsUnchecked = claimAuditSignCoverage(model, content)
+	}
 	if status == "ok" {
 		jsonOK, items = modelWatchParse(c.tag, content)
+		if items >= c.splitAdded {
+			items -= c.splitAdded // the model's own claims, not the server's twins
+		}
 		if c.tag == "highlights" && jsonOK == 1 {
 			vbChecked, vbFound, vbShown = modelWatchVerbatim(modelWatchHighlightGroups(content), c.input)
 		}
@@ -139,10 +161,12 @@ func (c *modelWatchCall) done(status, content string, promptTokens, completionTo
 			return
 		}
 		if _, err := analyticsDB.Exec(`INSERT INTO model_watch_events
-			(tag, client_model, upstream_model, status, json_ok, items, content_len, prompt_tokens, completion_tokens, cached_tokens, vb_checked, vb_found, vb_shown, framed)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(tag, client_model, upstream_model, status, json_ok, items, content_len, prompt_tokens, completion_tokens, cached_tokens, vb_checked, vb_found, vb_shown, framed,
+			split, signs_total, signs_unchecked)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			c.tag, c.clientModel, c.upstreamModel, status, jsonOK, items, len(content),
-			promptTokens, completionTokens, cachedTokens, vbChecked, vbFound, vbShown, c.framed); err != nil {
+			promptTokens, completionTokens, cachedTokens, vbChecked, vbFound, vbShown, c.framed,
+			c.split, signsTotal, signsUnchecked); err != nil {
 			log.Printf("⚠️ model_watch insert: %v", err)
 		}
 		modelWatchPrune()
@@ -175,7 +199,7 @@ func ensureModelWatchTable() error {
 			return
 		}
 		// Added 28.11 after the first deploy: schema-only ALTER, repeat-safe.
-		for _, col := range []string{"vb_checked INTEGER DEFAULT -1", "vb_found INTEGER DEFAULT 0", "vb_shown INTEGER DEFAULT 0", "framed INTEGER DEFAULT 0"} {
+		for _, col := range []string{"vb_checked INTEGER DEFAULT -1", "vb_found INTEGER DEFAULT 0", "vb_shown INTEGER DEFAULT 0", "framed INTEGER DEFAULT 0", "split INTEGER DEFAULT 0", "signs_total INTEGER DEFAULT 0", "signs_unchecked INTEGER DEFAULT 0"} {
 			if _, err := analyticsDB.Exec(`ALTER TABLE model_watch_events ADD COLUMN ` + col); err != nil &&
 				!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				log.Printf("⚠️ model_watch_events %s: %v", col, err)
@@ -463,6 +487,7 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		"cards_shown":       vbShown,
 		"problem":           problemKind,
 		"framed":            c.framed,
+		"split_added":       c.splitAdded,
 		"finish_reason":     c.finishReason,
 		"usage":             c.usage,
 		"reply":             clampBytes(content, modelWatchReplyBytes),
@@ -655,6 +680,70 @@ func modelWatchFrameLine(db *sql.DB, client, upstream string) (string, error) {
 		since.String, upstream, modelWatchLongInput, bl, bn, al, an, bc, ba, ac, aa), nil
 }
 
+// modelWatchSplitLines: before/after claim_audit_split.go (coordinator 28.11
+// 19:43) — the share of signs the app would not check, and what the guard
+// then did on answers that had a claim audit: found, free strip_first, paid
+// grounding_fix (per claim_audit call; base 4o-mini 7 days: 5.2 % of audited
+// answers got a grounding_fix). Before = 7 days before the first split call.
+func modelWatchSplitLines(db *sql.DB) (string, error) {
+	var cols int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('model_watch_events') WHERE name='split'`).Scan(&cols); err != nil || cols == 0 {
+		return "", err
+	}
+	var at sql.NullString
+	if err := db.QueryRow(`SELECT min(created_at) FROM model_watch_events WHERE tag = 'claim_audit' AND split = 1`).Scan(&at); err != nil || !at.Valid {
+		return "", err
+	}
+	cover := func(split int) (total, unchecked int, err error) {
+		err = db.QueryRow(`SELECT coalesce(sum(signs_total), 0), coalesce(sum(signs_unchecked), 0) FROM model_watch_events
+			WHERE tag = 'claim_audit' AND status = 'ok' AND split = ?`, split).Scan(&total, &unchecked)
+		return
+	}
+	bt, bu, err := cover(0)
+	if err != nil {
+		return "", err
+	}
+	atot, au, err := cover(1)
+	if err != nil {
+		return "", err
+	}
+	guard := func(where string, args ...interface{}) (audits, found, strip, fix int, err error) {
+		q := `WITH ca AS (SELECT DISTINCT answer_id FROM api_calls WHERE call_type = 'claim_audit' AND answer_id <> '' AND ` + where + `)
+			SELECT (SELECT count(*) FROM ca),
+			(SELECT count(*) FROM ai_guard_events WHERE kind = 'claim_audit_found' AND answer_id IN ca),
+			(SELECT count(*) FROM ai_guard_events WHERE kind = 'grounding_strip_first' AND answer_id IN ca),
+			(SELECT count(DISTINCT answer_id) FROM api_calls WHERE call_type = 'grounding_fix' AND answer_id IN ca)`
+		err = db.QueryRow(q, args...).Scan(&audits, &found, &strip, &fix)
+		return
+	}
+	ba, bf, bs, bx, err := guard("created_at >= datetime(?, '-7 days') AND created_at < ?", at.String, at.String)
+	if err != nil {
+		return "", err
+	}
+	aa, af, as, ax, err := guard("created_at >= ?", at.String)
+	if err != nil {
+		return "", err
+	}
+	pct := func(n, d int) float64 { return 100 * float64(n) / float64(max(d, 1)) }
+	return fmt.Sprintf("         правка «двойники знаков» с %s UTC — знаков без проверки: до %d из %d (%.1f %%), после %d из %d (%.1f %%)\n"+
+		"         на ответ с claim_audit: found %.2f / strip_first %.2f / с grounding_fix %.1f %% (до, %d ответов) → %.2f / %.2f / %.1f %% (после, %d)\n",
+		at.String, bu, bt, pct(bu, bt), au, atot, pct(au, atot),
+		float64(bf)/float64(max(ba, 1)), float64(bs)/float64(max(ba, 1)), pct(bx, ba), ba,
+		float64(af)/float64(max(aa, 1)), float64(as)/float64(max(aa, 1)), pct(ax, aa), aa), nil
+}
+
+// modelWatchFixAt: the first claim_audit call sent with the server-side
+// frame; ok=false before the fix (or on a table without the column).
+func modelWatchFixAt(db *sql.DB) (string, bool, error) {
+	var cols int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('model_watch_events') WHERE name='framed'`).Scan(&cols); err != nil || cols == 0 {
+		return "", false, err
+	}
+	var at sql.NullString
+	err := db.QueryRow(`SELECT min(created_at) FROM model_watch_events WHERE tag = 'claim_audit' AND framed = 1`).Scan(&at)
+	return at.String, at.Valid, err
+}
+
 // modelWatchSwitchedAt: the first call of the replacement for this type.
 func modelWatchSwitchedAt(db *sql.DB, tag, client, upstream string) (string, bool, error) {
 	var sw sql.NullString
@@ -692,15 +781,21 @@ func modelWatchZeroClaimsLine(db *sql.DB, client, upstream string, hours int) (s
 	if err != nil {
 		return "", "", err
 	}
-	at, aa, alt, al, err := count(upstream, fmt.Sprintf("created_at >= ? AND created_at >= datetime('now', '-%d hours')", hours), sw)
+	from, after := sw, "после"
+	if fixAt, fixed, err := modelWatchFixAt(db); err != nil {
+		return "", "", err
+	} else if fixed && fixAt > from {
+		from, after = fixAt, "после починки"
+	}
+	at, aa, alt, al, err := count(upstream, fmt.Sprintf("created_at >= ? AND created_at >= datetime('now', '-%d hours')", hours), from)
 	if err != nil {
 		return "", "", err
 	}
 	pct := func(t, a int) float64 { return 100 * float64(t) / float64(max(a, 1)) }
-	line := fmt.Sprintf("         ответов с 0 утверждений (короче 20 токенов): до %d из %d (%.1f %%), после %d из %d (%.1f %%)\n"+
-		"         из них при входе ≥ %d токенов: до %d из %d (%.1f %%), после %d из %d (%.1f %%)\n",
-		bt, ba, pct(bt, ba), at, aa, pct(at, aa),
-		modelWatchLongInput, blt, bl, pct(blt, bl), alt, al, pct(alt, al))
+	line := fmt.Sprintf("         ответов с 0 утверждений (короче 20 токенов): до %d из %d (%.1f %%), %s %d из %d (%.1f %%)\n"+
+		"         из них при входе ≥ %d токенов: до %d из %d (%.1f %%), %s %d из %d (%.1f %%)\n",
+		bt, ba, pct(bt, ba), after, at, aa, pct(at, aa),
+		modelWatchLongInput, blt, bl, pct(blt, bl), after, alt, al, pct(alt, al))
 	limit := pct(blt, bl) * modelWatchFailMultiple
 	if limit < modelWatchFailFloor*100 {
 		limit = modelWatchFailFloor * 100
@@ -836,8 +931,17 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 	if vbCols > 0 {
 		vbSelect = "vb_checked, vb_found, vb_shown"
 	}
+	// Since the server-side claim_audit fix (claim_audit_frame.go) the
+	// replacement's «после» side counts only framed calls (coordinator 28.11
+	// 19:42) — the pre-fix record stays visible in modelWatchFrameLine.
+	framedSelect, fixed := "0", false
+	if _, ok, err := modelWatchFixAt(db); err != nil {
+		return "", false, err
+	} else if ok {
+		framedSelect, fixed = "framed", true
+	}
 	rows, err := db.Query(`SELECT tag, client_model, upstream_model, status, json_ok, items, `+vbSelect+`,
-		prompt_tokens, completion_tokens, cached_tokens,
+		prompt_tokens, completion_tokens, cached_tokens, `+framedSelect+`,
 		created_at >= datetime('now', ?) AS recent
 		FROM model_watch_events WHERE created_at >= datetime('now', '-7 days')`, fmt.Sprintf("-%d hours", hours))
 	if err != nil {
@@ -849,9 +953,9 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 	upstreams := map[key]string{}
 	for rows.Next() {
 		var r modelWatchRow
-		var recent int
+		var recent, framed int
 		if err := rows.Scan(&r.tag, &r.client, &r.upstream, &r.status, &r.jsonOK, &r.items, &r.vbChecked, &r.vbFound, &r.vbShown,
-			&r.pt, &r.ct, &r.cached, &recent); err != nil {
+			&r.pt, &r.ct, &r.cached, &framed, &recent); err != nil {
 			return "", false, err
 		}
 		if !modelWatchTags[r.tag] {
@@ -864,6 +968,9 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 			}
 			before[k].add(r)
 		} else if recent == 1 {
+			if fixed && r.tag == "claim_audit" && framed == 0 {
+				continue // before the fix: shown in the «починка … до/после» line
+			}
 			if after[k] == nil {
 				after[k] = &modelWatchStats{}
 			}
@@ -948,6 +1055,11 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 				return "", false, err
 			} else if gl != "" {
 				sb.WriteString(gl)
+			}
+			if sl, err := modelWatchSplitLines(db); err != nil {
+				return "", false, err
+			} else {
+				sb.WriteString(sl)
 			}
 			if fl, err := modelWatchFrameLine(db, k.client, upstreams[k]); err != nil {
 				return "", false, err
