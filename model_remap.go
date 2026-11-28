@@ -102,6 +102,9 @@ func applyModelRemap(cfg modelRemapConfig, openAIRequest map[string]interface{},
 		openAIRequest["max_completion_tokens"] = mt
 	}
 	openAIRequest["reasoning_effort"] = cfg.effort
+	if claimAuditFrame && isClaimAuditCall(callType, rawCallType) {
+		frameClaimAudit(openAIRequest) // A270, claim_audit_frame.go
+	}
 	return to
 }
 

@@ -70,12 +70,22 @@ type modelWatchCall struct {
 	tag, clientModel, upstreamModel string
 	input                           string // last user message, whole (≤64 KB)
 	finishReason                    string
+	framed                          bool        // claim_audit_frame.go applied to this call
 	usage                           interface{} // the upstream usage object as returned
 }
 
 // setMeta records finish_reason and the whole usage object (reasoning
 // tokens, if the API reports them) for the sample — coordinator 28.11 18:20:
 // is the budget going into reasoning?
+// setFramed marks a call that went out with the server-side claim_audit
+// frame (A270, claim_audit_frame.go) — the report compares luna before and
+// after the fix, and its samples are kept apart.
+func (c *modelWatchCall) setFramed(framed bool) {
+	if c != nil {
+		c.framed = framed
+	}
+}
+
 func (c *modelWatchCall) setMeta(finishReason string, usage interface{}) {
 	if c == nil {
 		return
@@ -129,10 +139,10 @@ func (c *modelWatchCall) done(status, content string, promptTokens, completionTo
 			return
 		}
 		if _, err := analyticsDB.Exec(`INSERT INTO model_watch_events
-			(tag, client_model, upstream_model, status, json_ok, items, content_len, prompt_tokens, completion_tokens, cached_tokens, vb_checked, vb_found, vb_shown)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(tag, client_model, upstream_model, status, json_ok, items, content_len, prompt_tokens, completion_tokens, cached_tokens, vb_checked, vb_found, vb_shown, framed)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			c.tag, c.clientModel, c.upstreamModel, status, jsonOK, items, len(content),
-			promptTokens, completionTokens, cachedTokens, vbChecked, vbFound, vbShown); err != nil {
+			promptTokens, completionTokens, cachedTokens, vbChecked, vbFound, vbShown, c.framed); err != nil {
 			log.Printf("⚠️ model_watch insert: %v", err)
 		}
 		modelWatchPrune()
@@ -165,7 +175,7 @@ func ensureModelWatchTable() error {
 			return
 		}
 		// Added 28.11 after the first deploy: schema-only ALTER, repeat-safe.
-		for _, col := range []string{"vb_checked INTEGER DEFAULT -1", "vb_found INTEGER DEFAULT 0", "vb_shown INTEGER DEFAULT 0"} {
+		for _, col := range []string{"vb_checked INTEGER DEFAULT -1", "vb_found INTEGER DEFAULT 0", "vb_shown INTEGER DEFAULT 0", "framed INTEGER DEFAULT 0"} {
 			if _, err := analyticsDB.Exec(`ALTER TABLE model_watch_events ADD COLUMN ` + col); err != nil &&
 				!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 				log.Printf("⚠️ model_watch_events %s: %v", col, err)
@@ -399,7 +409,11 @@ func modelWatchDirBytes() int64 {
 func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbChecked, vbFound, vbShown, pt, ct int) {
 	modelWatchSampleMu.Lock()
 	defer modelWatchSampleMu.Unlock()
-	prefix := modelWatchUnsafe.ReplaceAllString(c.tag, "_") + "__" + modelWatchUnsafe.ReplaceAllString(c.upstreamModel, "_") + "__"
+	up := c.upstreamModel
+	if c.framed {
+		up += "_frame" // after the claim_audit fix: first 3 + every problem again
+	}
+	prefix := modelWatchUnsafe.ReplaceAllString(c.tag, "_") + "__" + modelWatchUnsafe.ReplaceAllString(up, "_") + "__"
 	if err := os.MkdirAll(modelWatchDir, 0o755); err != nil {
 		log.Printf("⚠️ model_watch sample dir: %v", err)
 		return
@@ -448,6 +462,7 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		"verbatim_found":    vbFound,
 		"cards_shown":       vbShown,
 		"problem":           problemKind,
+		"framed":            c.framed,
 		"finish_reason":     c.finishReason,
 		"usage":             c.usage,
 		"reply":             clampBytes(content, modelWatchReplyBytes),
@@ -603,6 +618,41 @@ func modelWatchCallsPerDay(db *sql.DB, tag, switched string) (float64, error) {
 	err := db.QueryRow(`SELECT count(*) FROM api_calls WHERE (client_tag = ? OR (client_tag = '' AND call_type = ?))
 		AND created_at >= datetime(?, '-7 days') AND created_at < ?`, tag, tag, switched, switched).Scan(&n)
 	return float64(n) / 7, err
+}
+
+// modelWatchFrameLine: luna before vs after the server-side claim_audit
+// frame (coordinator 28.11 18:28) on the two failures it targets — no claims
+// on an input of modelWatchLongInput+ tokens, and an unparsable (cut) reply.
+// Whole history of the replacement (model_watch_events keeps 14 days), not
+// the report window. Empty until the first framed call.
+func modelWatchFrameLine(db *sql.DB, client, upstream string) (string, error) {
+	var cols int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('model_watch_events') WHERE name='framed'`).Scan(&cols); err != nil || cols == 0 {
+		return "", err
+	}
+	var since sql.NullString
+	if err := db.QueryRow(`SELECT min(created_at) FROM model_watch_events WHERE tag = 'claim_audit'
+		AND client_model = ? AND upstream_model = ? AND framed = 1`, client, upstream).Scan(&since); err != nil || !since.Valid {
+		return "", err
+	}
+	side := func(framed int) (longEmpty, long, cut, all int, err error) {
+		err = db.QueryRow(`SELECT coalesce(sum(prompt_tokens >= ? AND json_ok = 1 AND items = 0), 0),
+			coalesce(sum(prompt_tokens >= ?), 0), coalesce(sum(json_ok = 0), 0), count(*)
+			FROM model_watch_events WHERE tag = 'claim_audit' AND client_model = ? AND upstream_model = ?
+			AND status = 'ok' AND framed = ?`, modelWatchLongInput, modelWatchLongInput, client, upstream, framed).
+			Scan(&longEmpty, &long, &cut, &all)
+		return
+	}
+	bl, bn, bc, ba, err := side(0)
+	if err != nil {
+		return "", err
+	}
+	al, an, ac, aa, err := side(1)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("         починка claim_audit (рамка) с %s UTC — до/после на %s: 0 утверждений при входе ≥ %d — %d из %d / %d из %d; обрезан или не разобран — %d из %d / %d из %d\n",
+		since.String, upstream, modelWatchLongInput, bl, bn, al, an, bc, ba, ac, aa), nil
 }
 
 // modelWatchSwitchedAt: the first call of the replacement for this type.
@@ -898,6 +948,11 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 				return "", false, err
 			} else if gl != "" {
 				sb.WriteString(gl)
+			}
+			if fl, err := modelWatchFrameLine(db, k.client, upstreams[k]); err != nil {
+				return "", false, err
+			} else {
+				sb.WriteString(fl)
 			}
 			if zl, za, err := modelWatchZeroClaimsLine(db, k.client, upstreams[k], hours); err != nil {
 				return "", false, err
