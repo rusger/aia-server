@@ -680,6 +680,24 @@ func modelWatchFrameLine(db *sql.DB, client, upstream string) (string, error) {
 		since.String, upstream, modelWatchLongInput, bl, bn, al, an, bc, ba, ac, aa), nil
 }
 
+// modelWatchAcceptedDay: the daily sum the owner accepted for the new models.
+// The price alarm compares against it (+modelWatchAcceptedSlack) instead of
+// the old model; the «до/после» line stays. Owner 28.11.2026 20:39 Berlin
+// (relayed by the coordinator with the quote): the frame and the twins stay,
+// +$0.011 a day over the old models accepted — the level is the report's
+// daily sum at that moment (18:56 UTC report: $0.2318).
+type modelWatchAccepted struct {
+	usd  float64
+	note string
+}
+
+var modelWatchAcceptedDay = modelWatchAccepted{
+	usd:  0.2318,
+	note: "владелец 28.11.2026 20:39 (Берлин): «я согласен с рекомендациями оставить как есть» (рамка и двойники claim_audit)",
+}
+
+const modelWatchAcceptedSlack = 0.10
+
 // modelWatchSplitLines: before/after claim_audit_split.go (coordinator 28.11
 // 19:43) — the share of signs the app would not check, and what the guard
 // then did on answers that had a claim audit: found, free strip_first, paid
@@ -1128,8 +1146,19 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 		// prices above stay for reference.
 		fmt.Fprintf(&sb, "сумма в сутки по %d типам (цена вызова × вызовов в сутки за 7 дней): до $%.4f, после $%.4f\n",
 			dayTypes, dayBefore, dayAfter)
+		acc := modelWatchAcceptedDay
+		if acc.usd > 0 {
+			fmt.Fprintf(&sb, "  принятый уровень: $%.4f в сутки — %s; тревога — выше $%.4f (+%.0f %%)\n",
+				acc.usd, acc.note, acc.usd*(1+modelWatchAcceptedSlack), modelWatchAcceptedSlack*100)
+		}
 		if dayThin {
 			fmt.Fprintf(&sb, "  мало данных по одному из типов — порог суммы не применяется\n")
+		} else if acc.usd > 0 {
+			if dayAfter > acc.usd*(1+modelWatchAcceptedSlack) {
+				alarm = true
+				fmt.Fprintf(&sb, "ТРЕВОГА A270 цена: сумма в сутки $%.4f — выше принятого владельцем уровня $%.4f больше чем на %.0f %% (старая модель $%.4f)\n",
+					dayAfter, acc.usd, modelWatchAcceptedSlack*100, dayBefore)
+			}
 		} else if dayAfter > dayBefore {
 			alarm = true
 			fmt.Fprintf(&sb, "ТРЕВОГА A270 цена: сумма в сутки $%.4f (было $%.4f)\n", dayAfter, dayBefore)

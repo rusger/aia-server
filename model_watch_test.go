@@ -445,7 +445,16 @@ func seedDayCost(t *testing.T, tags []string) {
 	}
 }
 
+// noAcceptedDay: the old-model rule (no owner-accepted level) for a test.
+func noAcceptedDay(t *testing.T) {
+	t.Helper()
+	old := modelWatchAcceptedDay
+	modelWatchAcceptedDay = modelWatchAccepted{}
+	t.Cleanup(func() { modelWatchAcceptedDay = old })
+}
+
 func TestModelWatchDailyCostAcrossTypes(t *testing.T) {
+	noAcceptedDay(t)
 	setupModelWatchDB(t)
 	ensureModelWatchTable()
 	seedDayCost(t, []string{"claim_audit", "highlights"})
@@ -459,6 +468,7 @@ func TestModelWatchDailyCostAcrossTypes(t *testing.T) {
 }
 
 func TestModelWatchDailyCostAlarm(t *testing.T) {
+	noAcceptedDay(t)
 	setupModelWatchDB(t)
 	ensureModelWatchTable()
 	seedDayCost(t, []string{"claim_audit"})
@@ -582,5 +592,25 @@ func TestModelWatchFramedSamplesAndComparison(t *testing.T) {
 	line, err := modelWatchFrameLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna")
 	if err != nil || !strings.Contains(line, "0 утверждений при входе ≥ 2000 — 1 из 4 / 0 из 1") {
 		t.Fatalf("line=%q err=%v", line, err)
+	}
+}
+
+func TestModelWatchDailyCostAcceptedLevel(t *testing.T) {
+	old := modelWatchAcceptedDay
+	t.Cleanup(func() { modelWatchAcceptedDay = old })
+	// after = $0.0018/day, old model $0.0013/day (see TestModelWatchDailyCostAlarm)
+	modelWatchAcceptedDay = modelWatchAccepted{usd: 0.0017, note: "принято в тесте"}
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	seedDayCost(t, []string{"claim_audit"})
+	text, alarm, _ := modelWatchReport(analyticsDB, 24)
+	if alarm || strings.Contains(text, "ТРЕВОГА A270 цена") || !strings.Contains(text, "до $0.0013, после $0.0018") ||
+		!strings.Contains(text, "принятый уровень: $0.0017 в сутки — принято в тесте; тревога — выше $0.0019 (+10 %)") {
+		t.Fatalf("within 10 %% of the accepted level must not alarm, and both lines stay:\n%s", text)
+	}
+	modelWatchAcceptedDay = modelWatchAccepted{usd: 0.0015, note: "принято в тесте"}
+	text, alarm, _ = modelWatchReport(analyticsDB, 24)
+	if !alarm || !strings.Contains(text, "ТРЕВОГА A270 цена: сумма в сутки $0.0018 — выше принятого владельцем уровня $0.0015 больше чем на 10 % (старая модель $0.0013)") {
+		t.Fatalf("over the accepted level + 10 %% must alarm:\n%s", text)
 	}
 }
