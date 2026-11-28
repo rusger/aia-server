@@ -71,3 +71,25 @@ func TestExtractorAnswerMigrationIsIdempotent(t *testing.T) {
 		t.Fatalf("extractor_answer columns = %d (%v)", n, err)
 	}
 }
+
+func TestExtractorAnswerInAdminExport(t *testing.T) {
+	resetCorpusTable(t)
+	postCorpus(t, map[string]string{"feature": "horoscope", "raw_answer": "a", "shipped_answer": "b",
+		"answer_id": "x4", "extractor_answer": "EXTRACT"})
+	waitForString(t, `SELECT extractor_answer FROM ai_guard_corpus WHERE answer_id='x4'`)
+	old := ADMIN_EMAILS
+	ADMIN_EMAILS = []string{"admin@test.local"}
+	t.Cleanup(func() { ADMIN_EMAILS = old })
+	r := httptest.NewRequest(http.MethodGet, "/api/admin/guard-corpus?admin_email=admin@test.local", nil)
+	w := httptest.NewRecorder()
+	adminGetGuardCorpus(w, r)
+	var resp struct {
+		Cases []map[string]interface{} `json:"cases"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil || len(resp.Cases) != 1 {
+		t.Fatalf("export: %v, %d cases", err, len(resp.Cases))
+	}
+	if got := resp.Cases[0]["extractor_answer"]; got != "EXTRACT" {
+		t.Fatalf("export extractor_answer = %v", got)
+	}
+}

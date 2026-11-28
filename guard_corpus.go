@@ -243,7 +243,7 @@ func adminGetGuardCorpus(w http.ResponseWriter, r *http.Request) {
 	}
 	sqlStr := `SELECT id, feature, model, language, kinds, sampled,
 	                  fact_basis, raw_answer, shipped_answer,
-	                  app_version, ruleset_version, created_at
+	                  app_version, ruleset_version, created_at, extractor_answer
 	           FROM ai_guard_corpus`
 	if len(where) > 0 {
 		sqlStr += " WHERE " + strings.Join(where, " AND ")
@@ -262,24 +262,25 @@ func adminGetGuardCorpus(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id, sampled int
 		var feature, model, language, kinds, factBasis, rawAnswer, shippedAnswer string
-		var appVersion, rulesetVersion, createdAt string
+		var appVersion, rulesetVersion, createdAt, extractorAnswer string
 		if err := rows.Scan(&id, &feature, &model, &language, &kinds, &sampled,
-			&factBasis, &rawAnswer, &shippedAnswer, &appVersion, &rulesetVersion, &createdAt); err != nil {
+			&factBasis, &rawAnswer, &shippedAnswer, &appVersion, &rulesetVersion, &createdAt, &extractorAnswer); err != nil {
 			continue
 		}
 		cases = append(cases, map[string]interface{}{
-			"id":              id,
-			"feature":         feature,
-			"model":           model,
-			"language":        language,
-			"kinds":           kinds,
-			"sampled":         sampled == 1,
-			"fact_basis":      factBasis,
-			"raw_answer":      rawAnswer,
-			"shipped_answer":  shippedAnswer,
-			"app_version":     appVersion,
-			"ruleset_version": rulesetVersion,
-			"created_at":      createdAt,
+			"id":               id,
+			"feature":          feature,
+			"model":            model,
+			"language":         language,
+			"kinds":            kinds,
+			"sampled":          sampled == 1,
+			"fact_basis":       factBasis,
+			"raw_answer":       rawAnswer,
+			"shipped_answer":   shippedAnswer,
+			"app_version":      appVersion,
+			"ruleset_version":  rulesetVersion,
+			"created_at":       createdAt,
+			"extractor_answer": extractorAnswer,
 		})
 	}
 
