@@ -259,7 +259,7 @@ func TestModelWatchVerbatimMirrorsApp(t *testing.T) {
 }
 
 func TestModelWatchVerbatimAlarms(t *testing.T) {
-	base := modelWatchStats{calls: 20, vbCalls: 20, vbChecked: 100, vbFound: 95, vbShown: 60, vbZero: 0}
+	base := modelWatchStats{calls: 20, vbCalls: 20, vbLong: 20, vbChecked: 100, vbFound: 95, vbShown: 60, vbZero: 0}
 	same := base
 	if a := modelWatchAlarms(base, same); len(a) != 0 {
 		t.Fatalf("equal shares raised %v", a)
@@ -612,5 +612,26 @@ func TestModelWatchDailyCostAcceptedLevel(t *testing.T) {
 	text, alarm, _ = modelWatchReport(analyticsDB, 24)
 	if !alarm || !strings.Contains(text, "ТРЕВОГА A270 цена: сумма в сутки $0.0018 — выше принятого владельцем уровня $0.0015 больше чем на 10 % (старая модель $0.0013)") {
 		t.Fatalf("over the accepted level + 10 %% must alarm:\n%s", text)
+	}
+}
+
+func TestModelWatchShortHighlightsKeptOutOfNoCards(t *testing.T) {
+	var s modelWatchStats
+	// a short reading with no cards (input < modelWatchHighlightsShort) …
+	s.add(modelWatchRow{tag: "highlights", status: "ok", jsonOK: 1, pt: modelWatchHighlightsShort - 1, vbChecked: 0})
+	// … and a long one with cards
+	s.add(modelWatchRow{tag: "highlights", status: "ok", jsonOK: 1, pt: modelWatchHighlightsShort, vbChecked: 3, vbFound: 3, vbShown: 3})
+	if s.vbZero != 0 || s.vbLong != 1 || s.vbShort != 1 || s.vbShortZero != 1 || s.vbCalls != 2 {
+		t.Fatalf("%+v", s)
+	}
+	after := modelWatchStats{calls: 20, vbCalls: 20, vbLong: 10, vbShort: 10, vbShortZero: 10, vbChecked: 100, vbFound: 95, vbShown: 30}
+	if a := modelWatchAlarms(modelWatchStats{calls: 20, vbCalls: 20, vbLong: 20, vbChecked: 100, vbFound: 95, vbShown: 60}, after); len(a) != 0 {
+		t.Fatalf("short readings without cards must not alarm: %v", a)
+	}
+	// a long reading with no cards still counts
+	var l modelWatchStats
+	l.add(modelWatchRow{tag: "highlights", status: "ok", jsonOK: 1, pt: 2000, vbChecked: 0})
+	if l.vbZero != 1 || l.vbLong != 1 {
+		t.Fatalf("%+v", l)
 	}
 }
