@@ -55,8 +55,11 @@ const (
 	radioCallJobTimeout     = 45 * time.Second
 	radioCallTranscribe     = "gpt-4o-mini-transcribe"
 	radioCallModerationURL  = "https://api.openai.com/v1/moderations"
-	radioCallLLM            = "gpt-4.1-mini"
 )
+
+// radioCallLLM: the call check/answer model. A270 (28.11.2026): gpt-4.1-mini
+// shuts down 14.01.2027 → gpt-6-luna by default, RADIO_CALL_LLM overrides.
+var radioCallLLM = envDefault("RADIO_CALL_LLM", "gpt-6-luna")
 
 var radioCallStations = []string{"moon", "sun", "mars", "mercury", "jupiter", "venus", "saturn", "rahu", "ketu"}
 
@@ -137,14 +140,16 @@ var radioCallModerateFn = func(ctx context.Context, text string) (bool, error) {
 
 // radioCallChatFn: one JSON-mode chat completion; returns the content and token usage.
 var radioCallChatFn = func(ctx context.Context, system, user string) (string, int, int, error) {
-	body, _ := json.Marshal(map[string]interface{}{
+	reqMap := map[string]interface{}{
 		"model":           radioCallLLM,
 		"response_format": map[string]string{"type": "json_object"},
 		"messages": []map[string]string{
 			{"role": "system", "content": system},
 			{"role": "user", "content": user},
 		},
-	})
+	}
+	addReasoningEffort(reqMap, radioCallLLM)
+	body, _ := json.Marshal(reqMap)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, openaiChatURL(), bytes.NewReader(body))
 	if err != nil {
 		return "", 0, 0, err

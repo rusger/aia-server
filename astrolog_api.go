@@ -3565,6 +3565,9 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     // A118: optional swap to the replacement model right before the call
     // (model_remap.go). Off by default — then nothing here changes.
     upstreamModel := applyModelRemap(modelRemap, openAIRequest, req.Model, callType, req.CallType)
+    // A270: watch every call whose client asked for a model OpenAI shuts down
+    // 14.01.2027 (model_watch.go) — before and after the switch. nil otherwise.
+    watch := modelWatchStart(req.Model, upstreamModel, callType, req.CallType, req.Messages)
 
     requestBody, err := json.Marshal(openAIRequest)
     if err != nil {
@@ -3595,6 +3598,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
 
     resp, err := client.Do(openAIReq)
     if err != nil {
+        watch.done("transport", "", 0, 0, 0)
         log.Printf("❌ OpenAI API error: %v", err)
         json.NewEncoder(w).Encode(ChatGPTProxyResponse{
             Success: false,
@@ -3606,6 +3610,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
 
     body, err := io.ReadAll(resp.Body)
     if err != nil {
+        watch.done("read", "", 0, 0, 0)
         json.NewEncoder(w).Encode(ChatGPTProxyResponse{
             Success: false,
             Error:   "Failed to read response",
@@ -3614,6 +3619,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     }
 
     if resp.StatusCode != 200 {
+        watch.done(fmt.Sprintf("http_%d", resp.StatusCode), "", 0, 0, 0)
         log.Printf("❌ OpenAI API error status %d: %s", resp.StatusCode, string(body))
         json.NewEncoder(w).Encode(ChatGPTProxyResponse{
             Success: false,
@@ -3625,6 +3631,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     // Parse OpenAI response
     var openAIResp map[string]interface{}
     if err := json.Unmarshal(body, &openAIResp); err != nil {
+        watch.done("bad_response", "", 0, 0, 0)
         json.NewEncoder(w).Encode(ChatGPTProxyResponse{
             Success: false,
             Error:   "Failed to parse response",
@@ -3635,6 +3642,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     // Extract content from response
     choices, ok := openAIResp["choices"].([]interface{})
     if !ok || len(choices) == 0 {
+        watch.done("bad_response", "", 0, 0, 0)
         json.NewEncoder(w).Encode(ChatGPTProxyResponse{
             Success: false,
             Error:   "Invalid response format",
@@ -3644,6 +3652,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
 
     firstChoice, ok := choices[0].(map[string]interface{})
     if !ok {
+        watch.done("bad_response", "", 0, 0, 0)
         json.NewEncoder(w).Encode(ChatGPTProxyResponse{
             Success: false,
             Error:   "Invalid choice format",
@@ -3653,6 +3662,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
 
     message, ok := firstChoice["message"].(map[string]interface{})
     if !ok {
+        watch.done("bad_response", "", 0, 0, 0)
         json.NewEncoder(w).Encode(ChatGPTProxyResponse{
             Success: false,
             Error:   "Invalid message format",
@@ -3662,6 +3672,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
 
     content, ok := message["content"].(string)
     if !ok {
+        watch.done("bad_response", "", 0, 0, 0)
         json.NewEncoder(w).Encode(ChatGPTProxyResponse{
             Success: false,
             Error:   "Invalid content format",
@@ -3698,6 +3709,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     // (grounding_fix / claim_audit / barnum_*) stay separable in the usage
     // reports, unknown client-supplied tags have been clamped to "chatgpt".
     logAPICallWithMeta(deviceID, callType, upstreamModel, req.AnswerID, promptTokens, completionTokens, totalTokens, cachedTokens, meta)
+    watch.done("ok", content, promptTokens, completionTokens, cachedTokens)
 
     // Crisis screen hit: hand the hotline block to the user ABOVE the normal
     // answer, as ordinary message text — old clients render it with no change.
@@ -9851,6 +9863,12 @@ func main() {
     }
     if len(os.Args) >= 2 && os.Args[1] == "fixed-answer-push-due" {
         runFixedAnswerPushDueCLI(os.Args[2:])
+        return
+    }
+    // A270: model switch watchdog report (model_watch.go), read-only DB.
+    //   ./astrolog_api a270-watch [hours]   exit 3 = ТРЕВОГА
+    if len(os.Args) >= 2 && os.Args[1] == "a270-watch" {
+        runModelWatchCLI(os.Args[2:])
         return
     }
     if len(os.Args) >= 2 && os.Args[1] == "seo-gen" {

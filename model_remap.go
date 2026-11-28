@@ -21,6 +21,12 @@ import (
 //	OPENAI_MODEL_REMAP_EFFORT reasoning_effort sent with a remapped call.
 //	                          Default "none" (API accepts none|low|medium|
 //	                          high|xhigh).
+//
+// A270 (28.11.2026): OPENAI_MODEL_REMAP_SKIP=none (or "-") means "skip
+// nothing" — an empty value still falls back to the default list.
+//
+// reasoningEffortFor gives the reasoning_effort for direct (non-proxy) calls
+// that name a gpt-6 model themselves (radio call, arbiter's openai tier).
 type modelRemapConfig struct {
 	models map[string]string
 	skip   map[string]bool
@@ -54,6 +60,9 @@ func loadModelRemap(pairs, skip, effort string) modelRemapConfig {
 	}
 	if strings.TrimSpace(skip) == "" {
 		skip = defaultModelRemapSkip
+	}
+	if s := strings.ToLower(strings.TrimSpace(skip)); s == "none" || s == "-" {
+		skip = ""
 	}
 	for _, ct := range strings.Split(skip, ",") {
 		if ct = strings.TrimSpace(ct); ct != "" {
@@ -94,4 +103,13 @@ func applyModelRemap(cfg modelRemapConfig, openAIRequest map[string]interface{},
 	}
 	openAIRequest["reasoning_effort"] = cfg.effort
 	return to
+}
+
+// addReasoningEffort sets reasoning_effort on a direct OpenAI request when the
+// model belongs to the gpt-6 family (they take it; the old family rejects it).
+// The level is the remap's (OPENAI_MODEL_REMAP_EFFORT, default "none").
+func addReasoningEffort(req map[string]interface{}, model string) {
+	if strings.HasPrefix(model, "gpt-6") {
+		req["reasoning_effort"] = modelRemap.effort
+	}
 }

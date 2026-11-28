@@ -74,7 +74,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":3}}'`+"
 	}
 }
 
-// claude and codex both fail → the OpenAI API tier answers with gpt-4.1;
+// claude and codex both fail → the OpenAI API tier answers with gpt-6-luna (A270);
 // with LLM_FALLBACK=off the claude error comes back untouched.
 func TestArbiterChainThirdTierAndOff(t *testing.T) {
 	dir := t.TempDir()
@@ -84,9 +84,10 @@ func TestArbiterChainThirdTierAndOff(t *testing.T) {
 		var req struct {
 			Model    string              `json:"model"`
 			Messages []map[string]string `json:"messages"`
+			Effort   string              `json:"reasoning_effort"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if req.Model != "gpt-4.1" || len(req.Messages) != 2 || req.Messages[1]["content"] != "p" {
+		if req.Model != "gpt-6-luna" || req.Effort != "none" || len(req.Messages) != 2 || req.Messages[1]["content"] != "p" {
 			t.Errorf("api request: %+v", req)
 		}
 		_, _ = w.Write([]byte(`{"model":"gpt-4.1","choices":[{"message":{"content":"from api"}}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}`))
@@ -103,7 +104,7 @@ func TestArbiterChainThirdTierAndOff(t *testing.T) {
 	defer func() { OPENAI_API_KEY = oldKey }()
 
 	reply, label, err := callModelChain(context.Background(), "p", "m")
-	if err != nil || reply != "from api" || label != "openai:gpt-4.1" {
+	if err != nil || reply != "from api" || label != "openai:gpt-6-luna" {
 		t.Fatalf("reply=%q label=%q err=%v", reply, label, err)
 	}
 	rows := readJournal(t, journal)
