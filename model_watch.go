@@ -374,7 +374,12 @@ func modelWatchNorm(s string) string {
 // HighlightsService.perGroup = 3 per group and marks only kept ones as seen).
 // The input is the request's user message — the three parts the app sent,
 // each under a "=== PART N ===" line, i.e. the reading's plain text.
-const modelWatchPerGroup = 3 // HighlightsService.perGroup (highlights_service.dart:39)
+const modelWatchPerGroup = 3
+
+// modelWatchHighlightsShort: highlights inputs below this many prompt tokens
+// (system prompt + a short reading) are kept out of the «без единой
+// карточки» alarm — see modelWatchStats.add (coordinator 28.11 20:54).
+const modelWatchHighlightsShort = 900 // HighlightsService.perGroup (highlights_service.dart:39)
 
 func modelWatchVerbatim(groups [][]string, input string) (checked, found, shown int) {
 	hay := modelWatchNorm(input)
@@ -514,6 +519,7 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 type modelWatchStats struct {
 	calls, fails, empty, jsonChecked, jsonBad, itemsN int
 	vbCalls, vbChecked, vbFound, vbShown, vbZero      int // highlights: verbatim sentences, cards shown
+	vbLong, vbShortZero, vbShort                      int // highlights: answers with input ≥ modelWatchHighlightsShort; short ones with / without cards
 	items                                             float64
 	cost, prompt, completion                          float64
 }
@@ -569,8 +575,19 @@ func (s *modelWatchStats) add(r modelWatchRow) {
 		s.vbChecked += r.vbChecked
 		s.vbFound += r.vbFound
 		s.vbShown += r.vbShown
-		if r.vbShown == 0 {
-			s.vbZero++ // the app shows no highlight cards for this reading
+		if r.pt < modelWatchHighlightsShort {
+			// A short reading may honestly have nothing to highlight: the old
+			// model returned empty lists on 5 of 93 inputs < 900 tokens and on
+			// 0 of 472 at ≥ 900 (api_calls, 7 days before 28.11.2026).
+			s.vbShort++
+			if r.vbShown == 0 {
+				s.vbShortZero++
+			}
+		} else {
+			s.vbLong++
+			if r.vbShown == 0 {
+				s.vbZero++ // the app shows no highlight cards for this reading
+			}
 		}
 	}
 	if r.status == "ok" || r.status == "empty" {
@@ -621,12 +638,12 @@ func modelWatchAlarms(before, after modelWatchStats) []string {
 			out = append(out, fmt.Sprintf("дословных предложений highlights %.0f %% (было %.0f %%)", a*100, b*100))
 		}
 	}
-	if after.vbCalls >= modelWatchMinCalls {
+	if after.vbLong >= modelWatchMinCalls {
 		bz := 0.0
-		if before.vbCalls > 0 {
-			bz = float64(before.vbZero) / float64(before.vbCalls)
+		if before.vbLong > 0 {
+			bz = float64(before.vbZero) / float64(before.vbLong)
 		}
-		if az := float64(after.vbZero) / float64(after.vbCalls); az > failLimit(bz) {
+		if az := float64(after.vbZero) / float64(after.vbLong); az > failLimit(bz) {
 			out = append(out, fmt.Sprintf("highlights без единой карточки %.1f %% ответов (было %.1f %%)", az*100, bz*100))
 		}
 	}
@@ -743,9 +760,14 @@ func modelWatchSplitLines(db *sql.DB) (string, error) {
 		return "", err
 	}
 	pct := func(n, d int) float64 { return 100 * float64(n) / float64(max(d, 1)) }
-	return fmt.Sprintf("         правка «двойники знаков» с %s UTC — знаков без проверки: до %d из %d (%.1f %%), после %d из %d (%.1f %%)\n"+
+	before := fmt.Sprintf("до %d из %d (%.1f %%)", bu, bt, pct(bu, bt))
+	if bt == 0 {
+		// signs_total is recorded only since this change: no «до» to show
+		before = "до — не считалось (замер на 9 образцах до правки: 30 из 94 без проверки)"
+	}
+	return fmt.Sprintf("         правка «двойники знаков» с %s UTC — знаков без проверки: %s, после %d из %d (%.1f %%)\n"+
 		"         на ответ с claim_audit: found %.2f / strip_first %.2f / с grounding_fix %.1f %% (до, %d ответов) → %.2f / %.2f / %.1f %% (после, %d)\n",
-		at.String, bu, bt, pct(bu, bt), au, atot, pct(au, atot),
+		at.String, before, au, atot, pct(au, atot),
 		float64(bf)/float64(max(ba, 1)), float64(bs)/float64(max(ba, 1)), pct(bx, ba), ba,
 		float64(af)/float64(max(aa, 1)), float64(as)/float64(max(aa, 1)), pct(ax, aa), aa), nil
 }
@@ -1047,9 +1069,10 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 			name, s.calls, s.fails, s.empty, s.jsonBad, s.jsonChecked, s.avg(s.items, s.itemsN),
 			s.avg(s.prompt, s.okCalls()), s.avg(s.completion, s.okCalls()), s.avg(s.cost, s.okCalls()))
 		if s.vbCalls > 0 {
-			fmt.Fprintf(&sb, "         дословно в тексте %d из %d предложений (%.0f %%), показано карточек %.1f на ответ, без единой карточки %d из %d ответов\n",
+			fmt.Fprintf(&sb, "         дословно в тексте %d из %d предложений (%.0f %%), показано карточек %.1f на ответ, без единой карточки %d из %d ответов (вход ≥ %d токенов); короткие (< %d): без карточек %d из %d — в тревогу не идут\n",
 				s.vbFound, s.vbChecked, 100*float64(s.vbFound)/float64(max(s.vbChecked, 1)),
-				float64(s.vbShown)/float64(s.vbCalls), s.vbZero, s.vbCalls)
+				float64(s.vbShown)/float64(s.vbCalls), s.vbZero, s.vbLong, modelWatchHighlightsShort,
+				modelWatchHighlightsShort, s.vbShortZero, s.vbShort)
 		}
 	}
 	for _, k := range keys {
