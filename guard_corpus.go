@@ -35,6 +35,11 @@ import (
 // a pathological or abusive row without truncating a legitimate one.
 const maxCorpusFieldBytes = 120000
 
+// maxExtractorAnswerBytes caps extractor_answer (A117 замер 11: the claim
+// extractor's raw reply for non-ru/en answers). Coordinator 28.11.2026: the
+// cap bounds disk growth at ~99 rows/day × 8000 B ≈ 24 MB/month.
+const maxExtractorAnswerBytes = 8000
+
 // Retention (90 days on the server) is NOT done here: rows older than 90 days are
 // archived (gdrive-crypt + Elements, sha-verified) and only then deleted by the
 // insta-agent archiver (owner 14.11.2026, A88 step 7). An in-process DELETE would
@@ -77,19 +82,35 @@ func ensureCorpusTable() error {
 			return
 		}
 		addAnswerIDColumn("ai_guard_corpus")
+		addExtractorAnswerColumn()
 	})
 	return corpusTableErr
 }
 
 func clampCorpusField(s string) string {
-	if len(s) <= maxCorpusFieldBytes {
+	return clampBytes(s, maxCorpusFieldBytes)
+}
+
+// clampBytes cuts s to at most max bytes without splitting a UTF-8 rune.
+func clampBytes(s string, max int) string {
+	if len(s) <= max {
 		return s
 	}
-	cut := maxCorpusFieldBytes
+	cut := max
 	for cut > 0 && (s[cut]&0xC0) == 0x80 { // don't split a UTF-8 rune
 		cut--
 	}
 	return s[:cut]
+}
+
+// addExtractorAnswerColumn: ALTER … ADD COLUMN with a constant DEFAULT is a
+// schema-only change in SQLite (no table rewrite), safe on the live corpus;
+// a second run hits "duplicate column" and is ignored.
+func addExtractorAnswerColumn() {
+	if _, err := analyticsDB.Exec(`ALTER TABLE ai_guard_corpus ADD COLUMN extractor_answer TEXT DEFAULT ''`); err != nil &&
+		!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		log.Printf("⚠️ ai_guard_corpus.extractor_answer migration: %v", err)
+	}
 }
 
 // GuardCorpusRequest is one captured case sent by the app. NO device id, NO
@@ -107,6 +128,9 @@ type GuardCorpusRequest struct {
 	RulesetVersion string `json:"ruleset_version"`
 	// Optional since 2026-10-26: per-answer chain id (see ChatGPTProxyRequest).
 	AnswerID string `json:"answer_id"`
+	// Optional since 2026-11-28 (A117 замер 11): the claim extractor's raw
+	// reply, non-ru/en answers only; "" from older clients.
+	ExtractorAnswer string `json:"extractor_answer"`
 }
 
 // guardCorpusReport ingests one captured case. JWT-protected (any signed-in
@@ -148,12 +172,13 @@ func guardCorpusReport(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		if _, err := analyticsDB.Exec(
 			`INSERT INTO ai_guard_corpus
-			 (feature, model, language, kinds, sampled, fact_basis, raw_answer, shipped_answer, app_version, ruleset_version, answer_id)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 (feature, model, language, kinds, sampled, fact_basis, raw_answer, shipped_answer, app_version, ruleset_version, answer_id, extractor_answer)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			req.Feature, req.Model, req.Language, req.Kinds, sampledInt,
 			clampCorpusField(req.FactBasis), clampCorpusField(req.RawAnswer),
 			clampCorpusField(req.ShippedAnswer), req.AppVersion, req.RulesetVersion,
 			clampAnswerID(req.AnswerID),
+			clampBytes(req.ExtractorAnswer, maxExtractorAnswerBytes),
 		); err != nil {
 			log.Printf("⚠️ ai_guard_corpus insert failed: %v", err)
 		}
@@ -218,7 +243,7 @@ func adminGetGuardCorpus(w http.ResponseWriter, r *http.Request) {
 	}
 	sqlStr := `SELECT id, feature, model, language, kinds, sampled,
 	                  fact_basis, raw_answer, shipped_answer,
-	                  app_version, ruleset_version, created_at
+	                  app_version, ruleset_version, created_at, extractor_answer
 	           FROM ai_guard_corpus`
 	if len(where) > 0 {
 		sqlStr += " WHERE " + strings.Join(where, " AND ")
@@ -237,24 +262,25 @@ func adminGetGuardCorpus(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var id, sampled int
 		var feature, model, language, kinds, factBasis, rawAnswer, shippedAnswer string
-		var appVersion, rulesetVersion, createdAt string
+		var appVersion, rulesetVersion, createdAt, extractorAnswer string
 		if err := rows.Scan(&id, &feature, &model, &language, &kinds, &sampled,
-			&factBasis, &rawAnswer, &shippedAnswer, &appVersion, &rulesetVersion, &createdAt); err != nil {
+			&factBasis, &rawAnswer, &shippedAnswer, &appVersion, &rulesetVersion, &createdAt, &extractorAnswer); err != nil {
 			continue
 		}
 		cases = append(cases, map[string]interface{}{
-			"id":              id,
-			"feature":         feature,
-			"model":           model,
-			"language":        language,
-			"kinds":           kinds,
-			"sampled":         sampled == 1,
-			"fact_basis":      factBasis,
-			"raw_answer":      rawAnswer,
-			"shipped_answer":  shippedAnswer,
-			"app_version":     appVersion,
-			"ruleset_version": rulesetVersion,
-			"created_at":      createdAt,
+			"id":               id,
+			"feature":          feature,
+			"model":            model,
+			"language":         language,
+			"kinds":            kinds,
+			"sampled":          sampled == 1,
+			"fact_basis":       factBasis,
+			"raw_answer":       rawAnswer,
+			"shipped_answer":   shippedAnswer,
+			"app_version":      appVersion,
+			"ruleset_version":  rulesetVersion,
+			"created_at":       createdAt,
+			"extractor_answer": extractorAnswer,
 		})
 	}
 
