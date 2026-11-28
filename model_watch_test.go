@@ -55,6 +55,7 @@ func TestModelWatchParse(t *testing.T) {
 		{"claim_audit", `{"other":1}`, 0, 0},
 		{"highlights", `{"1":["a","b"],"2":["c"],"3":[]}`, 1, 3},
 		{"highlights", `{"x":["a"],"y":["b"],"z":["c"]}`, 1, 3},
+		{"highlights", `{"a":["1"],"b":["2"],"c":["3"],"d":["4","5"]}`, 1, 3},
 		{"highlights", `{"1":"oops"}`, 0, 0},
 		{"chatgpt", `free text`, -1, 0},
 	}

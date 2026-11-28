@@ -198,9 +198,17 @@ func modelWatchParse(tag, content string) (int, int) {
 				lists++
 			}
 		}
-		if lists == 0 { // the app also takes the first three keys in any naming
-			for _, v := range obj {
-				if l, ok := v.([]interface{}); ok {
+		if lists == 0 { // like the app: the first three keys in sorted order, any naming
+			keys := make([]string, 0, len(obj))
+			for k := range obj {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			if len(keys) > 3 {
+				keys = keys[:3]
+			}
+			for _, k := range keys {
+				if l, ok := obj[k].([]interface{}); ok {
 					n += len(l)
 					lists++
 				}
@@ -361,7 +369,7 @@ func runModelWatchCLI(args []string) {
 			hours = h
 		}
 	}
-	db, err := sql.Open("sqlite", "file:./analytics.db?mode=ro&_pragma=busy_timeout(5000)")
+	db, err := sql.Open("sqlite", "file:"+getEnv("ANALYTICS_DB_PATH", "./analytics.db")+"?mode=ro&_pragma=busy_timeout(5000)")
 	if err != nil {
 		fmt.Printf("open: %v\n", err)
 		os.Exit(1)
