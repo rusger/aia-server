@@ -374,12 +374,12 @@ func modelWatchNorm(s string) string {
 // HighlightsService.perGroup = 3 per group and marks only kept ones as seen).
 // The input is the request's user message — the three parts the app sent,
 // each under a "=== PART N ===" line, i.e. the reading's plain text.
-const modelWatchPerGroup = 3
+const modelWatchPerGroup = 3 // HighlightsService.perGroup (highlights_service.dart:39)
 
 // modelWatchHighlightsShort: highlights inputs below this many prompt tokens
 // (system prompt + a short reading) are kept out of the «без единой
 // карточки» alarm — see modelWatchStats.add (coordinator 28.11 20:54).
-const modelWatchHighlightsShort = 900 // HighlightsService.perGroup (highlights_service.dart:39)
+const modelWatchHighlightsShort = 900
 
 func modelWatchVerbatim(groups [][]string, input string) (checked, found, shown int) {
 	hay := modelWatchNorm(input)
