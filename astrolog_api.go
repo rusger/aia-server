@@ -3565,7 +3565,8 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     // A118: optional swap to the replacement model right before the call
     // (model_remap.go). Off by default — then nothing here changes.
     upstreamModel := applyModelRemap(modelRemap, openAIRequest, req.Model, callType, req.CallType)
-    // A270: watch every call whose client asked for a model OpenAI shuts down
+    // A270: watch the call types switched 28.11 (claim_audit, highlights,
+    // marathon_report) when the client asked for a model OpenAI shuts down
     // 14.01.2027 (model_watch.go) — before and after the switch. nil otherwise.
     watch := modelWatchStart(req.Model, upstreamModel, callType, req.CallType, req.Messages)
 

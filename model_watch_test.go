@@ -90,7 +90,7 @@ func TestModelWatchRowsAndAtMostThreeSamples(t *testing.T) {
 		t.Fatalf("samples = %d, want %d", len(files), modelWatchSamples)
 	}
 	b, _ := os.ReadFile(files[0])
-	if !strings.Contains(string(b), `"input_excerpt": "the input"`) || !strings.Contains(string(b), `"client_model": "gpt-4o-mini"`) {
+	if !strings.Contains(string(b), `"input": "the input"`) || !strings.Contains(string(b), `"client_model": "gpt-4o-mini"`) {
 		t.Fatalf("sample: %s", b)
 	}
 }
@@ -228,5 +228,93 @@ func TestModelWatchReportIgnoresOutOfScopeRows(t *testing.T) {
 	text, alarm, _ := modelWatchReport(analyticsDB, 24)
 	if alarm || strings.Contains(text, "chatgpt") {
 		t.Fatalf("out-of-scope rows reported:\n%s", text)
+	}
+}
+
+func TestModelWatchVerbatimMirrorsApp(t *testing.T) {
+	input := "=== PART 1 ===\nТвоя Луна в Раке даёт глубокую «эмоциональную» чуткость.\u00a0Это   редкий дар.\n=== PART 2 ===\n事业整体相对平稳，适合处理既有任务、展示成果、修正文案或推进专业沟通。\n"
+	reply := `{"1":["Твоя Луна в Раке даёт глубокую эмоциональную чуткость.","Твоя Луна в Раке дарит глубокую чуткость к людям.","коротко"],` +
+		`"2":["事业整体相对平稳，适合处理既有任务、展示成果、修正文案或推进专业沟通。","Твоя Луна в Раке даёт глубокую эмоциональную чуткость."],"3":[]}`
+	checked, found := modelWatchVerbatim(modelWatchHighlightGroups(reply), input)
+	// "коротко" (< 20) skipped, the repeat skipped; quotes and nbsp normalised as in the app.
+	if checked != 3 || found != 2 {
+		t.Fatalf("checked=%d found=%d, want 3/2", checked, found)
+	}
+	if g := modelWatchHighlightGroups(`{"a":["x"],"b":[],"c":["y"]}`); len(g) != 3 || g[0][0] != "x" || g[2][0] != "y" {
+		t.Fatalf("fallback keys: %v", g)
+	}
+	if g := modelWatchHighlightGroups(`{"part1":["p"],"third_2":["q"]}`); g[0][0] != "p" || g[1][0] != "q" {
+		t.Fatalf("alt names: %v", g)
+	}
+}
+
+func TestModelWatchVerbatimAlarms(t *testing.T) {
+	base := modelWatchStats{calls: 20, vbCalls: 20, vbChecked: 100, vbFound: 95, vbZero: 0}
+	same := base
+	if a := modelWatchAlarms(base, same); len(a) != 0 {
+		t.Fatalf("equal shares raised %v", a)
+	}
+	worse := base
+	worse.vbFound = 80
+	if a := strings.Join(modelWatchAlarms(base, worse), ";"); !strings.Contains(a, "дословных предложений") {
+		t.Fatalf("lower verbatim share must alarm: %q", a)
+	}
+	blank := base
+	blank.vbZero = 2 // 10 % of readings with no cards, before 0 %
+	if a := strings.Join(modelWatchAlarms(base, blank), ";"); !strings.Contains(a, "без единой карточки") {
+		t.Fatalf("no-cards alarm: %q", a)
+	}
+	small := modelWatchStats{calls: 20, vbCalls: 20, vbChecked: 5, vbFound: 1}
+	if a := modelWatchAlarms(modelWatchStats{vbChecked: 5, vbFound: 5}, small); strings.Contains(strings.Join(a, ";"), "дословных") {
+		t.Fatalf("under %d sentences the share is not judged: %v", modelWatchMinVerbatim, a)
+	}
+}
+
+func TestModelWatchRecordsVerbatimAndFullInput(t *testing.T) {
+	setupModelWatchDB(t)
+	long := strings.Repeat("Солнце в десятом доме даёт заметную карьеру. ", 200) // > 2 KB
+	msgs := []map[string]string{{"role": "user", "content": long}}
+	modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "chatgpt", "highlights", msgs).
+		done("ok", `{"1":["Солнце в десятом доме даёт заметную карьеру."],"2":["Выдуманная фраза, которой нет в тексте."],"3":[]}`, 10, 5, 0)
+	waitRows(t, 1)
+	var c, f int
+	analyticsDB.QueryRow(`SELECT vb_checked, vb_found FROM model_watch_events`).Scan(&c, &f)
+	if c != 2 || f != 1 {
+		t.Fatalf("vb %d/%d", c, f)
+	}
+	time.Sleep(200 * time.Millisecond)
+	files, _ := filepath.Glob(filepath.Join(modelWatchDir, "highlights__*.json"))
+	b, _ := os.ReadFile(files[0])
+	if !strings.Contains(string(b), `"verbatim_found": 1`) || len(b) < len(long) {
+		t.Fatalf("sample lacks the whole input or verbatim (%d bytes)", len(b))
+	}
+}
+
+func TestModelWatchMigratesFirstDeployTable(t *testing.T) {
+	setupModelWatchDB(t)
+	// the table as the first deploy (28.11 16:45) created it, without vb_*
+	if _, err := analyticsDB.Exec(`CREATE TABLE model_watch_events (id INTEGER PRIMARY KEY AUTOINCREMENT,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP, tag TEXT NOT NULL, client_model TEXT NOT NULL,
+		upstream_model TEXT NOT NULL, status TEXT NOT NULL, json_ok INTEGER DEFAULT -1, items INTEGER DEFAULT 0,
+		content_len INTEGER DEFAULT 0, prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0,
+		cached_tokens INTEGER DEFAULT 0)`); err != nil {
+		t.Fatal(err)
+	}
+	analyticsDB.Exec(`INSERT INTO model_watch_events (tag, client_model, upstream_model, status) VALUES ('highlights','gpt-4.1-mini','gpt-4.1-mini','ok')`)
+	if _, _, err := modelWatchReport(analyticsDB, 24); err != nil {
+		t.Fatalf("report on the old table: %v", err)
+	}
+	if err := ensureModelWatchTable(); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	analyticsDB.QueryRow(`SELECT count(*) FROM pragma_table_info('model_watch_events') WHERE name IN ('vb_checked','vb_found')`).Scan(&n)
+	if n != 2 {
+		t.Fatalf("migrated columns = %d", n)
+	}
+	var vb int
+	analyticsDB.QueryRow(`SELECT vb_checked FROM model_watch_events`).Scan(&vb)
+	if vb != -1 {
+		t.Fatalf("old rows must read vb_checked=-1, got %d", vb)
 	}
 }
