@@ -3569,6 +3569,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     // marathon_report) when the client asked for a model OpenAI shuts down
     // 14.01.2027 (model_watch.go) — before and after the switch. nil otherwise.
     watch := modelWatchStart(req.Model, upstreamModel, callType, req.CallType, req.Messages)
+    watch.setFramed(claimAuditFramed(openAIRequest))
 
     requestBody, err := json.Marshal(openAIRequest)
     if err != nil {

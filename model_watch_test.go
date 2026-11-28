@@ -557,3 +557,30 @@ func TestModelWatchSampleKeepsUsageAndFinish(t *testing.T) {
 	var nilCall *modelWatchCall
 	nilCall.setMeta("stop", nil) // must not panic
 }
+
+func TestModelWatchFramedSamplesAndComparison(t *testing.T) {
+	setupModelWatchDB(t)
+	msgs := []map[string]string{{"role": "user", "content": "long reading"}}
+	call := func(framed bool, content string, pt int) {
+		c := modelWatchStart("gpt-4o-mini", "gpt-6-luna", "claim_audit", "claim_audit", msgs)
+		c.setFramed(framed)
+		c.done("ok", content, pt, 10, 0)
+	}
+	for i := 0; i < 3; i++ {
+		call(false, `{"claims":[{"type":"position"}]}`, 2500)
+	}
+	waitRows(t, 3)
+	time.Sleep(200 * time.Millisecond)
+	call(false, `{"claims":[]}`, 5127) // before the fix: long and empty
+	call(true, `{"claims":[{"type":"house"}]}`, 2600)
+	waitRows(t, 5)
+	time.Sleep(300 * time.Millisecond)
+	framed, _ := filepath.Glob(filepath.Join(modelWatchDir, "claim_audit__gpt-6-luna_frame__[0-9]*.json"))
+	if len(framed) != 1 {
+		t.Fatalf("framed samples %d, want 1 (first 3 start again after the fix)", len(framed))
+	}
+	line, err := modelWatchFrameLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna")
+	if err != nil || !strings.Contains(line, "0 утверждений при входе ≥ 2000 — 1 из 4 / 0 из 1") {
+		t.Fatalf("line=%q err=%v", line, err)
+	}
+}
