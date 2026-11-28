@@ -3468,6 +3468,15 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     }
     defer releaseSingleFlight()
 
+    // A270: CLAIM_AUDIT_OFF answers the app's claim audit with an empty list
+    // without calling OpenAI (claim_audit_off.go). Off by default.
+    if claimAuditKilled(claimAuditOff, callType, req.CallType) {
+        recordClaimAuditOff(req.Model)
+        finishSingleFlight(claimAuditOffReply)
+        json.NewEncoder(w).Encode(ChatGPTProxyResponse{Success: true, Content: claimAuditOffReply})
+        return
+    }
+
     // Daily AI ceiling by DB entitlement — the non-spoofable backstop against a
     // patched free client spamming premium AI. Counted per device from the same
     // api_calls log used for cost reporting. Returns 402 (not 429) so the client

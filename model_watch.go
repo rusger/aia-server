@@ -1061,6 +1061,11 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 	})
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "A270 сторож моделей: «после» = последние %d ч на новой модели, «до» = старая модель за 7 дней\n", hours)
+	if ol, err := modelWatchOffLine(db, hours); err != nil {
+		return "", false, err
+	} else {
+		sb.WriteString(ol)
+	}
 	alarm := false
 	var dayBefore, dayAfter float64 // $ a day at the app's own volume, all watched types
 	dayTypes, dayThin := 0, false
