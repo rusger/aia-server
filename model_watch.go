@@ -69,6 +69,18 @@ var (
 type modelWatchCall struct {
 	tag, clientModel, upstreamModel string
 	input                           string // last user message, whole (≤64 KB)
+	finishReason                    string
+	usage                           interface{} // the upstream usage object as returned
+}
+
+// setMeta records finish_reason and the whole usage object (reasoning
+// tokens, if the API reports them) for the sample — coordinator 28.11 18:20:
+// is the budget going into reasoning?
+func (c *modelWatchCall) setMeta(finishReason string, usage interface{}) {
+	if c == nil {
+		return
+	}
+	c.finishReason, c.usage = finishReason, usage
 }
 
 // modelWatchStart returns a watch for this call, or nil when the client did
@@ -396,7 +408,18 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 	// app cannot parse (cut at the token limit, garbage) or an empty one — up
 	// to modelWatchProblemCap (coordinator 28.11 17:19). The directory never
 	// grows past modelWatchDirCapBytes.
-	problem := status == "empty" || jsonOK == 0
+	// claim_audit with parsed JSON and no claims: the guard then checks
+	// nothing (coordinator 28.11 18:19) — keep its input too.
+	problemKind := ""
+	switch {
+	case status == "empty":
+		problemKind = "empty"
+	case jsonOK == 0:
+		problemKind = "json"
+	case c.tag == "claim_audit" && jsonOK == 1 && items == 0:
+		problemKind = "no_claims"
+	}
+	problem := problemKind != ""
 	pattern, kind := prefix+"[0-9]*.json", "sample"
 	limit := modelWatchSamples
 	if existing, _ := filepath.Glob(filepath.Join(modelWatchDir, pattern)); problem && len(existing) >= modelWatchSamples {
@@ -424,6 +447,9 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		"verbatim_checked":  vbChecked,
 		"verbatim_found":    vbFound,
 		"cards_shown":       vbShown,
+		"problem":           problemKind,
+		"finish_reason":     c.finishReason,
+		"usage":             c.usage,
 		"reply":             clampBytes(content, modelWatchReplyBytes),
 	}
 	b, _ := json.MarshalIndent(sample, "", "  ")
@@ -591,28 +617,50 @@ func modelWatchSwitchedAt(db *sql.DB, tag, client, upstream string) (string, boo
 // guard then checks nothing) — completion under 20 tokens in api_calls, the
 // old model 7 days before the switch vs the replacement in the window after
 // it (coordinator 28.11 18:12). Shown without an alarm.
-func modelWatchZeroClaimsLine(db *sql.DB, client, upstream string, hours int) (string, error) {
+//
+// The alarm (coordinator 28.11 18:20): no claims on an input of at least
+// modelWatchLongInput prompt tokens — a long reading always states
+// placements, so an empty list there means the guard checked nothing (4o-mini:
+// 0 of 388 such answers before the switch). Alarm when the share of empty
+// replies among long inputs passes the usual fail limit of the old share.
+const modelWatchLongInput = 2000
+
+func modelWatchZeroClaimsLine(db *sql.DB, client, upstream string, hours int) (string, string, error) {
 	sw, ok, err := modelWatchSwitchedAt(db, "claim_audit", client, upstream)
 	if err != nil || !ok {
-		return "", err
+		return "", "", err
 	}
-	count := func(model, where string, args ...interface{}) (tiny, all int, err error) {
-		q := `SELECT coalesce(sum(completion_tokens < 20), 0), count(*) FROM api_calls
-			WHERE call_type = 'claim_audit' AND model = ? AND ` + where
-		err = db.QueryRow(q, append([]interface{}{model}, args...)...).Scan(&tiny, &all)
+	count := func(model, where string, args ...interface{}) (tiny, all, longTiny, long int, err error) {
+		q := `SELECT coalesce(sum(completion_tokens < 20), 0), count(*),
+			coalesce(sum(completion_tokens < 20 AND prompt_tokens >= ?), 0), coalesce(sum(prompt_tokens >= ?), 0)
+			FROM api_calls WHERE call_type = 'claim_audit' AND model = ? AND ` + where
+		err = db.QueryRow(q, append([]interface{}{modelWatchLongInput, modelWatchLongInput, model}, args...)...).
+			Scan(&tiny, &all, &longTiny, &long)
 		return
 	}
-	bt, ba, err := count(client, "created_at >= datetime(?, '-7 days') AND created_at < ?", sw, sw)
+	bt, ba, blt, bl, err := count(client, "created_at >= datetime(?, '-7 days') AND created_at < ?", sw, sw)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	at, aa, err := count(upstream, fmt.Sprintf("created_at >= ? AND created_at >= datetime('now', '-%d hours')", hours), sw)
+	at, aa, alt, al, err := count(upstream, fmt.Sprintf("created_at >= ? AND created_at >= datetime('now', '-%d hours')", hours), sw)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	pct := func(t, a int) float64 { return 100 * float64(t) / float64(max(a, 1)) }
-	return fmt.Sprintf("         ответов с 0 утверждений (короче 20 токенов): до %d из %d (%.1f %%), после %d из %d (%.1f %%)\n",
-		bt, ba, pct(bt, ba), at, aa, pct(at, aa)), nil
+	line := fmt.Sprintf("         ответов с 0 утверждений (короче 20 токенов): до %d из %d (%.1f %%), после %d из %d (%.1f %%)\n"+
+		"         из них при входе ≥ %d токенов: до %d из %d (%.1f %%), после %d из %d (%.1f %%)\n",
+		bt, ba, pct(bt, ba), at, aa, pct(at, aa),
+		modelWatchLongInput, blt, bl, pct(blt, bl), alt, al, pct(alt, al))
+	limit := pct(blt, bl) * modelWatchFailMultiple
+	if limit < modelWatchFailFloor*100 {
+		limit = modelWatchFailFloor * 100
+	}
+	alarm := ""
+	if alt > 0 && pct(alt, al) > limit {
+		alarm = fmt.Sprintf("claim_audit вернул 0 утверждений при входе ≥ %d токенов: %d из %d (%.1f %%), было %d из %d (%.1f %%) — гард ничего не проверил",
+			modelWatchLongInput, alt, al, pct(alt, al), blt, bl, pct(blt, bl))
+	}
+	return line, alarm, nil
 }
 
 // modelWatchFirstDay: the replacement's stats over its first 24 h for this
@@ -851,10 +899,14 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 			} else if gl != "" {
 				sb.WriteString(gl)
 			}
-			if zl, err := modelWatchZeroClaimsLine(db, k.client, upstreams[k], hours); err != nil {
+			if zl, za, err := modelWatchZeroClaimsLine(db, k.client, upstreams[k], hours); err != nil {
 				return "", false, err
-			} else if zl != "" {
+			} else {
 				sb.WriteString(zl)
+				if za != "" {
+					alarm = true
+					fmt.Fprintf(&sb, "ТРЕВОГА A270 %s: %s\n", k.tag, za)
+				}
 			}
 		}
 		if b.okCalls() > 0 && a.okCalls() > 0 {

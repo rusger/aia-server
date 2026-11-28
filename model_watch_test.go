@@ -482,8 +482,78 @@ func TestModelWatchZeroClaimsLine(t *testing.T) {
 	add("gpt-4o-mini", "-2 days", 7)
 	add("gpt-6-luna", "-1 hours", 7)
 	add("gpt-6-luna", "-1 hours", 900)
-	line, err := modelWatchZeroClaimsLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
+	line, _, err := modelWatchZeroClaimsLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
 	if err != nil || !strings.Contains(line, "до 1 из 20 (5.0 %), после 1 из 2 (50.0 %)") {
 		t.Fatalf("line=%q err=%v", line, err)
 	}
+}
+
+func TestModelWatchNoClaimsIsProblemSample(t *testing.T) {
+	setupModelWatchDB(t)
+	msgs := []map[string]string{{"role": "user", "content": "long natal reading"}}
+	for i := 0; i < 3; i++ {
+		modelWatchStart("gpt-4o-mini", "gpt-6-luna", "claim_audit", "claim_audit", msgs).done("ok", `{"claims":[{"type":"position"}]}`, 10, 10, 0)
+		modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", `{"1":["a"],"2":[],"3":[]}`, 10, 10, 0)
+	}
+	waitRows(t, 6) // samples are written asynchronously: let the first 3 land first
+	time.Sleep(300 * time.Millisecond)
+	modelWatchStart("gpt-4o-mini", "gpt-6-luna", "claim_audit", "claim_audit", msgs).done("ok", `{"claims":[]}`, 10, 7, 0)
+	modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", `{"1":[],"2":[],"3":[]}`, 10, 7, 0)
+	waitRows(t, 8)
+	time.Sleep(300 * time.Millisecond)
+	ca, _ := filepath.Glob(filepath.Join(modelWatchDir, "claim_audit__gpt-6-luna__problem-*.json"))
+	hl, _ := filepath.Glob(filepath.Join(modelWatchDir, "highlights__gpt-6-luna__problem-*.json"))
+	if len(ca) != 1 || len(hl) != 0 {
+		t.Fatalf("claim_audit problems=%d highlights problems=%d, want 1/0", len(ca), len(hl))
+	}
+	b, _ := os.ReadFile(ca[0])
+	if !strings.Contains(string(b), `"problem": "no_claims"`) || !strings.Contains(string(b), "long natal reading") {
+		t.Fatalf("sample: %s", b)
+	}
+}
+
+func TestModelWatchLongInputNoClaimsAlarm(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	analyticsDB.Exec(`INSERT INTO model_watch_events (created_at, tag, client_model, upstream_model, status)
+		VALUES (datetime('now','-3 hours'),'claim_audit','gpt-4o-mini','gpt-6-luna','ok')`)
+	add := func(model, age string, pt, ct int) {
+		analyticsDB.Exec(`INSERT INTO api_calls (device_id, call_type, model, created_at, prompt_tokens, completion_tokens)
+			VALUES ('d','claim_audit',?,datetime('now',?),?,?)`, model, age, pt, ct)
+	}
+	for i := 0; i < 40; i++ {
+		add("gpt-4o-mini", "-2 days", 2500, 600) // long inputs, never empty
+	}
+	add("gpt-4o-mini", "-2 days", 900, 7) // a short one may be empty
+	add("gpt-6-luna", "-1 hours", 900, 7)
+	add("gpt-6-luna", "-1 hours", 2500, 900)
+	line, alarm, _ := modelWatchZeroClaimsLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
+	if alarm != "" || !strings.Contains(line, "до 0 из 40 (0.0 %), после 0 из 1 (0.0 %)") {
+		t.Fatalf("short empty reply must not alarm: %q\n%s", alarm, line)
+	}
+	add("gpt-6-luna", "-1 hours", 5127, 7)
+	line, alarm, _ = modelWatchZeroClaimsLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
+	if !strings.Contains(alarm, "1 из 2 (50.0 %), было 0 из 40") {
+		t.Fatalf("long empty reply must alarm: %q\n%s", alarm, line)
+	}
+}
+
+func TestModelWatchSampleKeepsUsageAndFinish(t *testing.T) {
+	setupModelWatchDB(t)
+	c := modelWatchStart("gpt-4o-mini", "gpt-6-luna", "claim_audit", "claim_audit", []map[string]string{{"role": "user", "content": "x"}})
+	c.setMeta("stop", map[string]interface{}{"completion_tokens": 7.0,
+		"completion_tokens_details": map[string]interface{}{"reasoning_tokens": 0.0}})
+	c.done("ok", `{"claims":[]}`, 10, 7, 0)
+	waitRows(t, 1)
+	time.Sleep(200 * time.Millisecond)
+	files, _ := filepath.Glob(filepath.Join(modelWatchDir, "claim_audit__*.json"))
+	if len(files) != 1 {
+		t.Fatalf("files %v", files)
+	}
+	b, _ := os.ReadFile(files[0])
+	if !strings.Contains(string(b), `"finish_reason": "stop"`) || !strings.Contains(string(b), `"reasoning_tokens": 0`) {
+		t.Fatalf("sample: %s", b)
+	}
+	var nilCall *modelWatchCall
+	nilCall.setMeta("stop", nil) // must not panic
 }

@@ -3710,6 +3710,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     // (grounding_fix / claim_audit / barnum_*) stay separable in the usage
     // reports, unknown client-supplied tags have been clamped to "chatgpt".
     logAPICallWithMeta(deviceID, callType, upstreamModel, req.AnswerID, promptTokens, completionTokens, totalTokens, cachedTokens, meta)
+    watch.setMeta(meta.FinishReason, openAIResp["usage"])
     watch.done("ok", content, promptTokens, completionTokens, cachedTokens)
 
     // Crisis screen hit: hand the hotline block to the user ABOVE the normal
