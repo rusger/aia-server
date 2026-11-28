@@ -1,0 +1,499 @@
+package main
+
+// A270 «умный сторож» (owner 28.11.2026: «переводите все на новые модели…
+// поставьте сторожа… сразу пришлёт образцы… не надо переплачивать отдельным
+// тестом»). OpenAI shuts down gpt-4o-mini / gpt-4.1-mini / gpt-4.1 on
+// 14.01.2027; the proxy remaps them to gpt-6-luna (model_remap.go). This file
+// watches every proxied call whose CLIENT asked for one of those models —
+// before the switch (upstream = the old model, the baseline) and after it
+// (upstream = the replacement) — at no extra model cost:
+//
+//   - one row per call in model_watch_events (outcome, whether the reply is
+//     the JSON the app parses, how many items it holds, tokens), kept 14 days;
+//   - the first 3 replies per (tag, upstream model) as sample files in
+//     MODEL_WATCH_DIR (default logs/a270-watch) — never more than 3, restarts
+//     included, so the directory stays a few hundred KB;
+//   - `astrolog_api a270-watch [hours]` (read-only DB) compares the two and
+//     prints ТРЕВОГА lines (exit 3) when the switch made things worse.
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var modelWatchOld = map[string]bool{"gpt-4o-mini": true, "gpt-4.1-mini": true, "gpt-4.1": true}
+
+const (
+	modelWatchSamples      = 3
+	modelWatchInputBytes   = 2048
+	modelWatchReplyBytes   = 8192
+	modelWatchKeepDays     = 14
+	modelWatchMinCalls     = 5    // fewer calls than this → ratios are not judged
+	modelWatchRatioLimit   = 1.5  // items per reply moved more than this → alarm
+	modelWatchFailFloor    = 0.02 // failure shares under 2 % never alarm
+	modelWatchFailMultiple = 2.0
+)
+
+var (
+	modelWatchDir       = envDefault("MODEL_WATCH_DIR", "logs/a270-watch")
+	modelWatchTableOnce sync.Once
+	modelWatchTableErr  error
+	modelWatchSampleMu  sync.Mutex
+	modelWatchPruneMu   sync.Mutex
+	modelWatchPrunedAt  time.Time
+)
+
+type modelWatchCall struct {
+	tag, clientModel, upstreamModel string
+	input                           string
+}
+
+// modelWatchStart returns a watch for this call, or nil when the client did
+// not ask for a model being shut down (then done() is a no-op).
+func modelWatchStart(clientModel, upstreamModel, callType, rawCallType string, messages []map[string]string) *modelWatchCall {
+	if !modelWatchOld[clientModel] {
+		return nil
+	}
+	tag := strings.TrimSpace(rawCallType)
+	if tag == "" {
+		tag = callType
+	}
+	input := ""
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i]["role"] == "user" {
+			input = messages[i]["content"]
+			break
+		}
+	}
+	return &modelWatchCall{tag: tag, clientModel: clientModel, upstreamModel: upstreamModel,
+		input: clampBytes(input, modelWatchInputBytes)}
+}
+
+// done records the outcome. status: ok | transport | read | http_<code> |
+// bad_response; an "ok" with blank content is stored as "empty".
+func (c *modelWatchCall) done(status, content string, promptTokens, completionTokens, cachedTokens int) {
+	if c == nil || analyticsDB == nil {
+		return
+	}
+	if status == "ok" && strings.TrimSpace(content) == "" {
+		status = "empty"
+	}
+	jsonOK, items := -1, 0
+	if status == "ok" {
+		jsonOK, items = modelWatchParse(c.tag, content)
+	}
+	go func() {
+		if err := ensureModelWatchTable(); err != nil {
+			return
+		}
+		if _, err := analyticsDB.Exec(`INSERT INTO model_watch_events
+			(tag, client_model, upstream_model, status, json_ok, items, content_len, prompt_tokens, completion_tokens, cached_tokens)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			c.tag, c.clientModel, c.upstreamModel, status, jsonOK, items, len(content),
+			promptTokens, completionTokens, cachedTokens); err != nil {
+			log.Printf("⚠️ model_watch insert: %v", err)
+		}
+		modelWatchPrune()
+		if status == "ok" || status == "empty" {
+			c.writeSample(status, content, jsonOK, items, promptTokens, completionTokens)
+		}
+	}()
+}
+
+func ensureModelWatchTable() error {
+	modelWatchTableOnce.Do(func() {
+		_, modelWatchTableErr = analyticsDB.Exec(`
+		CREATE TABLE IF NOT EXISTS model_watch_events (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			tag TEXT NOT NULL,
+			client_model TEXT NOT NULL,
+			upstream_model TEXT NOT NULL,
+			status TEXT NOT NULL,
+			json_ok INTEGER DEFAULT -1,
+			items INTEGER DEFAULT 0,
+			content_len INTEGER DEFAULT 0,
+			prompt_tokens INTEGER DEFAULT 0,
+			completion_tokens INTEGER DEFAULT 0,
+			cached_tokens INTEGER DEFAULT 0
+		);
+		CREATE INDEX IF NOT EXISTS idx_model_watch_date ON model_watch_events(created_at);`)
+		if modelWatchTableErr != nil {
+			log.Printf("❌ model_watch_events create: %v", modelWatchTableErr)
+		}
+	})
+	return modelWatchTableErr
+}
+
+// modelWatchPrune keeps the table at 14 days; runs at most once an hour.
+func modelWatchPrune() {
+	modelWatchPruneMu.Lock()
+	if time.Since(modelWatchPrunedAt) < time.Hour {
+		modelWatchPruneMu.Unlock()
+		return
+	}
+	modelWatchPrunedAt = time.Now()
+	modelWatchPruneMu.Unlock()
+	if _, err := analyticsDB.Exec(`DELETE FROM model_watch_events WHERE created_at < datetime('now', ?)`,
+		fmt.Sprintf("-%d days", modelWatchKeepDays)); err != nil {
+		log.Printf("⚠️ model_watch prune: %v", err)
+	}
+}
+
+var modelWatchFence = regexp.MustCompile("```(?:json)?\\s*([\\s\\S]*?)```")
+
+// modelWatchJSONObject mirrors the app's lenient read: optional code fence,
+// then the outermost {...}.
+func modelWatchJSONObject(content string) (map[string]interface{}, bool) {
+	s := strings.TrimSpace(content)
+	if m := modelWatchFence.FindStringSubmatch(s); m != nil {
+		s = strings.TrimSpace(m[1])
+	}
+	start, end := strings.Index(s, "{"), strings.LastIndex(s, "}")
+	if start < 0 || end <= start {
+		return nil, false
+	}
+	var obj map[string]interface{}
+	if err := json.Unmarshal([]byte(s[start:end+1]), &obj); err != nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+// modelWatchParse: json_ok 1/0 and the item count for the two JSON features
+// the app parses (claim_audit → "claims" list, as chatgpt_service.dart;
+// highlights → sentences in groups "1","2","3", as highlights_service.dart);
+// -1 for free-text features.
+func modelWatchParse(tag, content string) (int, int) {
+	switch tag {
+	case "claim_audit":
+		obj, ok := modelWatchJSONObject(content)
+		if !ok {
+			return 0, 0
+		}
+		claims, ok := obj["claims"].([]interface{})
+		if !ok {
+			return 0, 0
+		}
+		return 1, len(claims)
+	case "highlights":
+		obj, ok := modelWatchJSONObject(content)
+		if !ok {
+			return 0, 0
+		}
+		n, lists := 0, 0
+		for _, k := range []string{"1", "2", "3"} {
+			if l, ok := obj[k].([]interface{}); ok {
+				n += len(l)
+				lists++
+			}
+		}
+		if lists == 0 { // like the app: the first three keys in sorted order, any naming
+			keys := make([]string, 0, len(obj))
+			for k := range obj {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			if len(keys) > 3 {
+				keys = keys[:3]
+			}
+			for _, k := range keys {
+				if l, ok := obj[k].([]interface{}); ok {
+					n += len(l)
+					lists++
+				}
+			}
+		}
+		if lists == 0 {
+			return 0, 0
+		}
+		return 1, n
+	}
+	return -1, 0
+}
+
+var modelWatchUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, pt, ct int) {
+	modelWatchSampleMu.Lock()
+	defer modelWatchSampleMu.Unlock()
+	prefix := modelWatchUnsafe.ReplaceAllString(c.tag, "_") + "__" + modelWatchUnsafe.ReplaceAllString(c.upstreamModel, "_") + "__"
+	if err := os.MkdirAll(modelWatchDir, 0o755); err != nil {
+		log.Printf("⚠️ model_watch sample dir: %v", err)
+		return
+	}
+	existing, _ := filepath.Glob(filepath.Join(modelWatchDir, prefix+"*.json"))
+	if len(existing) >= modelWatchSamples {
+		return
+	}
+	sample := map[string]interface{}{
+		"at":                time.Now().UTC().Format(time.RFC3339),
+		"tag":               c.tag,
+		"client_model":      c.clientModel,
+		"upstream_model":    c.upstreamModel,
+		"status":            status,
+		"json_ok":           jsonOK,
+		"items":             items,
+		"prompt_tokens":     pt,
+		"completion_tokens": ct,
+		"input_excerpt":     c.input,
+		"reply":             clampBytes(content, modelWatchReplyBytes),
+	}
+	b, _ := json.MarshalIndent(sample, "", "  ")
+	name := filepath.Join(modelWatchDir, prefix+strconv.FormatInt(time.Now().UnixNano(), 10)+".json")
+	if err := os.WriteFile(name, b, 0o644); err != nil {
+		log.Printf("⚠️ model_watch sample: %v", err)
+		return
+	}
+	log.Printf("🔎 A270 sample %d/%d: %s", len(existing)+1, modelWatchSamples, name)
+}
+
+// ---- report -------------------------------------------------------------
+
+type modelWatchStats struct {
+	calls, fails, empty, jsonChecked, jsonBad, itemsN int
+	items                                             float64
+	cost, prompt, completion                          float64
+}
+
+func (s modelWatchStats) share(n int) float64 {
+	if s.calls == 0 {
+		return 0
+	}
+	return float64(n) / float64(s.calls)
+}
+
+func (s modelWatchStats) jsonBadShare() float64 {
+	if s.jsonChecked == 0 {
+		return 0
+	}
+	return float64(s.jsonBad) / float64(s.jsonChecked)
+}
+
+func (s modelWatchStats) avg(v float64, n int) float64 {
+	if n == 0 {
+		return 0
+	}
+	return v / float64(n)
+}
+
+type modelWatchRow struct {
+	tag, client, upstream, status string
+	jsonOK, items                 int
+	pt, ct, cached                int64
+	before                        bool
+}
+
+func (s *modelWatchStats) add(r modelWatchRow) {
+	s.calls++
+	switch {
+	case r.status == "empty":
+		s.empty++
+	case r.status != "ok":
+		s.fails++
+	}
+	if r.jsonOK >= 0 {
+		s.jsonChecked++
+		if r.jsonOK == 0 {
+			s.jsonBad++
+		} else {
+			s.items += float64(r.items)
+			s.itemsN++
+		}
+	}
+	if r.status == "ok" || r.status == "empty" {
+		s.cost += financeTokenCostUSD(r.upstream, r.pt, r.ct, r.cached, false)
+		s.prompt += float64(r.pt)
+		s.completion += float64(r.ct)
+	}
+}
+
+func (s modelWatchStats) okCalls() int { return s.calls - s.fails }
+
+// modelWatchAlarms compares the replacement (after) with the old model
+// (before) for one tag; returns human-readable alarm reasons.
+func modelWatchAlarms(before, after modelWatchStats) []string {
+	var out []string
+	if after.calls < modelWatchMinCalls {
+		return nil
+	}
+	failLimit := func(prev float64) float64 {
+		l := prev * modelWatchFailMultiple
+		if l < modelWatchFailFloor {
+			l = modelWatchFailFloor
+		}
+		return l
+	}
+	if a, b := after.share(after.fails), before.share(before.fails); a > failLimit(b) {
+		out = append(out, fmt.Sprintf("ошибки API %.1f %% (было %.1f %%)", a*100, b*100))
+	}
+	if a, b := after.share(after.empty), before.share(before.empty); a > failLimit(b) {
+		out = append(out, fmt.Sprintf("пустые ответы %.1f %% (было %.1f %%)", a*100, b*100))
+	}
+	if a, b := after.jsonBadShare(), before.jsonBadShare(); after.jsonChecked > 0 && a > failLimit(b) {
+		out = append(out, fmt.Sprintf("неразобранный JSON %.1f %% (было %.1f %%)", a*100, b*100))
+	}
+	if before.itemsN >= modelWatchMinCalls && after.itemsN >= modelWatchMinCalls {
+		bi, ai := before.avg(before.items, before.itemsN), after.avg(after.items, after.itemsN)
+		if bi > 0 && (ai > bi*modelWatchRatioLimit || ai*modelWatchRatioLimit < bi) {
+			out = append(out, fmt.Sprintf("элементов на ответ %.1f (было %.1f)", ai, bi))
+		}
+	}
+	if before.okCalls() > 0 && after.okCalls() > 0 {
+		bc, ac := before.avg(before.cost, before.okCalls()), after.avg(after.cost, after.okCalls())
+		if ac > bc {
+			out = append(out, fmt.Sprintf("цена вызова $%.5f (было $%.5f)", ac, bc))
+		}
+	}
+	return out
+}
+
+// runModelWatchCLI: astrolog_api a270-watch [hours]. "after" = calls served
+// by a replacement model in the last [hours] (default 24); "before" = calls
+// served by the old model itself in the last 7 days, from model_watch_events
+// plus, for price and tokens, api_calls (it holds the whole week).
+func runModelWatchCLI(args []string) {
+	hours := 24
+	if len(args) > 0 {
+		if h, err := strconv.Atoi(args[0]); err == nil && h > 0 {
+			hours = h
+		}
+	}
+	db, err := sql.Open("sqlite", "file:"+getEnv("ANALYTICS_DB_PATH", "./analytics.db")+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		fmt.Printf("open: %v\n", err)
+		os.Exit(1)
+	}
+	defer db.Close()
+	text, alarm, err := modelWatchReport(db, hours)
+	if err != nil {
+		fmt.Printf("report: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Print(text)
+	if alarm {
+		os.Exit(3)
+	}
+}
+
+func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
+	rows, err := db.Query(`SELECT tag, client_model, upstream_model, status, json_ok, items,
+		prompt_tokens, completion_tokens, cached_tokens,
+		created_at >= datetime('now', ?) AS recent
+		FROM model_watch_events WHERE created_at >= datetime('now', '-7 days')`, fmt.Sprintf("-%d hours", hours))
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	type key struct{ tag, client string }
+	before, after := map[key]*modelWatchStats{}, map[key]*modelWatchStats{}
+	upstreams := map[key]string{}
+	for rows.Next() {
+		var r modelWatchRow
+		var recent int
+		if err := rows.Scan(&r.tag, &r.client, &r.upstream, &r.status, &r.jsonOK, &r.items,
+			&r.pt, &r.ct, &r.cached, &recent); err != nil {
+			return "", false, err
+		}
+		k := key{r.tag, r.client}
+		if r.upstream == r.client {
+			if before[k] == nil {
+				before[k] = &modelWatchStats{}
+			}
+			before[k].add(r)
+		} else if recent == 1 {
+			if after[k] == nil {
+				after[k] = &modelWatchStats{}
+			}
+			after[k].add(r)
+			upstreams[k] = r.upstream
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, err
+	}
+	// api_calls baseline for price/tokens: the old model's own rows, 7 days.
+	for k := range after {
+		if before[k] == nil {
+			before[k] = &modelWatchStats{}
+		}
+		if before[k].okCalls() >= modelWatchMinCalls {
+			continue
+		}
+		var n int
+		var pt, ct, cached sql.NullInt64
+		err := db.QueryRow(`SELECT count(*), sum(prompt_tokens), sum(completion_tokens), sum(cached_tokens)
+			FROM api_calls WHERE model = ? AND created_at >= datetime('now', '-7 days')
+			AND (client_tag = ? OR (client_tag = '' AND call_type = ?))`, k.client, k.tag, k.tag).
+			Scan(&n, &pt, &ct, &cached)
+		if err != nil || n == 0 {
+			continue
+		}
+		b := before[k]
+		b.cost = financeTokenCostUSD(k.client, pt.Int64, ct.Int64, cached.Int64, false)
+		b.prompt, b.completion = float64(pt.Int64), float64(ct.Int64)
+		b.calls, b.fails, b.empty = n, 0, 0 // api_calls holds successes only
+	}
+	keys := make([]key, 0, len(before)+len(after))
+	seen := map[key]bool{}
+	for k := range before {
+		keys, seen[k] = append(keys, k), true
+	}
+	for k := range after {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].tag != keys[j].tag {
+			return keys[i].tag < keys[j].tag
+		}
+		return keys[i].client < keys[j].client
+	})
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "A270 сторож моделей: «после» = последние %d ч на новой модели, «до» = старая модель за 7 дней\n", hours)
+	alarm := false
+	line := func(name string, s modelWatchStats) {
+		fmt.Fprintf(&sb, "  %-6s вызовов %d, ошибок %d, пустых %d, JSON не разобран %d/%d, элементов на ответ %.1f, токены %.0f→%.0f, цена вызова $%.5f\n",
+			name, s.calls, s.fails, s.empty, s.jsonBad, s.jsonChecked, s.avg(s.items, s.itemsN),
+			s.avg(s.prompt, s.okCalls()), s.avg(s.completion, s.okCalls()), s.avg(s.cost, s.okCalls()))
+	}
+	for _, k := range keys {
+		b, a := before[k], after[k]
+		if b == nil {
+			b = &modelWatchStats{}
+		}
+		up := upstreams[k]
+		if up == "" {
+			up = "(ещё не переведён)"
+		}
+		fmt.Fprintf(&sb, "%s [%s → %s]\n", k.tag, k.client, up)
+		line("до", *b)
+		if a == nil {
+			fmt.Fprintf(&sb, "  после: вызовов нет\n")
+			continue
+		}
+		line("после", *a)
+		if a.calls < modelWatchMinCalls {
+			fmt.Fprintf(&sb, "  мало данных (< %d вызовов) — пороги не применяются\n", modelWatchMinCalls)
+		}
+		for _, why := range modelWatchAlarms(*b, *a) {
+			alarm = true
+			fmt.Fprintf(&sb, "ТРЕВОГА A270 %s: %s\n", k.tag, why)
+		}
+	}
+	if !alarm {
+		fmt.Fprintf(&sb, "тревог нет\n")
+	}
+	return sb.String(), alarm, nil
+}

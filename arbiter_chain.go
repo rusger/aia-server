@@ -249,13 +249,15 @@ func callOpenAITier(ctx context.Context, prompt, model string) (string, int64, i
 	}
 	ctx, cancel := context.WithTimeout(ctx, llmChainTimeout)
 	defer cancel()
-	body, err := json.Marshal(map[string]interface{}{
+	reqMap := map[string]interface{}{
 		"model": model,
 		"messages": []map[string]string{
 			{"role": "system", "content": codexArbiterInstructions},
 			{"role": "user", "content": prompt},
 		},
-	})
+	}
+	addReasoningEffort(reqMap, model) // A270: gpt-4.1 → gpt-6-luna (shutdown 14.01.2027)
+	body, err := json.Marshal(reqMap)
 	if err != nil {
 		return "", 0, 0, &llmTierErr{"error", err}
 	}
@@ -309,7 +311,7 @@ func callOpenAITier(ctx context.Context, prompt, model string) (string, int64, i
 
 // callModelChain runs the arbiter prompt through the tiers. It returns the
 // reply and a provider-qualified model label for the audit row ("claude:<model>"
-// when the first tier answered, "codex:gpt-5.6-sol" / "openai:gpt-4.1" when a
+// when the first tier answered, "codex:gpt-5.6-sol" / "openai:gpt-6-luna" when a
 // fallback did). On total failure the last tier's error is returned; every
 // attempt is already in the journal.
 func callModelChain(ctx context.Context, prompt, claudeModel string) (string, string, error) {
@@ -323,7 +325,7 @@ func callModelChain(ctx context.Context, prompt, claudeModel string) (string, st
 		case "codex":
 			tiers = append(tiers, tier{"codex", envDefault("CODEX_MODEL", "gpt-5.6-sol"), callCodexTier})
 		case "openai":
-			tiers = append(tiers, tier{"openai", envDefault("LLM_API_FALLBACK_MODEL", "gpt-4.1"), callOpenAITier})
+			tiers = append(tiers, tier{"openai", envDefault("LLM_API_FALLBACK_MODEL", "gpt-6-luna"), callOpenAITier})
 		}
 	}
 	var last error
