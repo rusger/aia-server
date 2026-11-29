@@ -635,3 +635,29 @@ func TestModelWatchShortHighlightsKeptOutOfNoCards(t *testing.T) {
 		t.Fatalf("%+v", l)
 	}
 }
+
+func TestModelWatchLongHighlightsNoCardsIsProblemSample(t *testing.T) {
+	setupModelWatchDB(t)
+	msgs := []map[string]string{{"role": "user", "content": "долгий разбор натальной карты"}}
+	for i := 0; i < 3; i++ {
+		modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", `{"1":["a"],"2":[],"3":[]}`, 1200, 10, 0)
+	}
+	waitRows(t, 3)
+	time.Sleep(300 * time.Millisecond)
+	// short input with no cards — honest, not a problem
+	modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", `{"1":[],"2":[],"3":[]}`, modelWatchHighlightsShort-1, 13, 0)
+	// long input with no cards — a problem sample with the input and the raw reply
+	modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", `{"1":[],"2":[],"3":[]}`, modelWatchHighlightsShort, 13, 0)
+	waitRows(t, 5)
+	time.Sleep(300 * time.Millisecond)
+	hl, _ := filepath.Glob(filepath.Join(modelWatchDir, "highlights__gpt-6-luna__problem-*.json"))
+	if len(hl) != 1 {
+		t.Fatalf("highlights problem samples=%d, want 1 (only the long one)", len(hl))
+	}
+	b, _ := os.ReadFile(hl[0])
+	for _, want := range []string{`"problem": "no_cards"`, "долгий разбор натальной карты", `{\"1\":[],\"2\":[],\"3\":[]}`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("sample lacks %s:\n%s", want, b)
+		}
+	}
+}
