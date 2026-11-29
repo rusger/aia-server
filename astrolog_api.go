@@ -3530,10 +3530,10 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     isO1Model := req.Model == "o1" || strings.HasPrefix(req.Model, "o1-")
 
     // Process messages for o1 model (convert system messages to user messages)
-    messages := req.Messages
+    messages := withGuruChatRules(req.Messages) // A299: no-refusal rule for the Guru chat
     if isO1Model {
-        processedMessages := make([]map[string]string, 0, len(req.Messages))
-        for _, msg := range req.Messages {
+        processedMessages := make([]map[string]string, 0, len(messages))
+        for _, msg := range messages {
             if msg["role"] == "system" {
                 // o1 doesn't support system role - convert to user
                 processedMessages = append(processedMessages, map[string]string{

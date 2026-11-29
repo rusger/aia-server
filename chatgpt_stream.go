@@ -115,7 +115,7 @@ func chatGPTStreamProxy(w http.ResponseWriter, r *http.Request) {
 	meta.MaxTokens = req.MaxTokens // the limit actually sent upstream (0 = none)
 	openAIRequest := map[string]interface{}{
 		"model":          req.Model,
-		"messages":       req.Messages,
+		"messages":       withGuruChatRules(req.Messages), // A299: no-refusal rule for the Guru chat
 		"stream":         true,
 		"stream_options": map[string]interface{}{"include_usage": true},
 	}
