@@ -1066,6 +1066,11 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 	} else {
 		sb.WriteString(ol)
 	}
+	if sl, err := modelWatchShadowLine(db, hours); err != nil {
+		return "", false, err
+	} else {
+		sb.WriteString(sl)
+	}
 	alarm := false
 	var dayBefore, dayAfter float64 // $ a day at the app's own volume, all watched types
 	dayTypes, dayThin := 0, false

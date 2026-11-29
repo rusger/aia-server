@@ -3731,6 +3731,15 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     watch.setMeta(meta.FinishReason, openAIResp["usage"])
     watch.done("ok", content, promptTokens, completionTokens, cachedTokens)
 
+    // A270: shadow mode — keep the claim list for offline review, give the app
+    // an empty one so the answer ships untouched (claim_audit_shadow.go).
+    if claimAuditShadowed(claimAuditShadow, claimAuditOff, callType, req.CallType) {
+        recordClaimAuditShadow(claimAuditShadowRow{answerID: req.AnswerID, clientModel: req.Model, upstreamModel: upstreamModel,
+            finishReason: meta.FinishReason, promptTokens: promptTokens, completionTokens: completionTokens,
+            input: lastUserMessage(req.Messages), reply: content})
+        content = claimAuditOffReply
+    }
+
     // Crisis screen hit: hand the hotline block to the user ABOVE the normal
     // answer, as ordinary message text — old clients render it with no change.
     if crisisHit {
