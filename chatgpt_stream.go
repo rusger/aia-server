@@ -250,5 +250,9 @@ func chatGPTStreamGenerate(buf *streamBuf, body io.ReadCloser, deviceID, callTyp
 		deviceID, promptTokens, cachedTokens, completionTokens)
 	logAPICallWithMeta(deviceID, callType, model, answerID,
 		promptTokens, completionTokens, totalTokens, cachedTokens, meta)
-	emit(map[string]interface{}{"done": true})
+	done := map[string]interface{}{"done": true}
+	if serverGuardPolicy != nil {
+		done["guard"] = serverGuardPolicy // A270, guard_policy.go
+	}
+	emit(done)
 }
