@@ -3693,6 +3693,8 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     meta.FinishReason, _ = firstChoice["finish_reason"].(string)
     // A270: give the app's validator a position twin for every sign it would
     // otherwise skip (claim_audit_split.go). Fail-open; any model.
+    // The shadow row keeps the model's own claim list, before any twins.
+    claimAuditModelReply := content
     if claimAuditSplit && isClaimAuditCall(callType, req.CallType) {
         modelReply := content
         var added int
@@ -3730,6 +3732,15 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     logAPICallWithMeta(deviceID, callType, upstreamModel, req.AnswerID, promptTokens, completionTokens, totalTokens, cachedTokens, meta)
     watch.setMeta(meta.FinishReason, openAIResp["usage"])
     watch.done("ok", content, promptTokens, completionTokens, cachedTokens)
+
+    // A270: shadow mode — keep the claim list for offline review, give the app
+    // an empty one so the answer ships untouched (claim_audit_shadow.go).
+    if claimAuditShadowed(claimAuditShadow, claimAuditOff, callType, req.CallType) {
+        recordClaimAuditShadow(claimAuditShadowRow{answerID: req.AnswerID, clientModel: req.Model, upstreamModel: upstreamModel,
+            finishReason: meta.FinishReason, promptTokens: promptTokens, completionTokens: completionTokens,
+            input: lastUserMessage(req.Messages), reply: claimAuditModelReply})
+        content = claimAuditOffReply
+    }
 
     // Crisis screen hit: hand the hotline block to the user ABOVE the normal
     // answer, as ordinary message text — old clients render it with no change.
