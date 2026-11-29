@@ -214,6 +214,8 @@ type ChatGPTProxyResponse struct {
     // ("daily_limit"), so hitting the AI quota shows the upgrade sheet instead
     // of a generic error. Old clients ignore the extra field.
     Code string `json:"code,omitempty"`
+    // Guard: the app's fact-guard policy (guard_policy.go). Nil = no field.
+    Guard *guardPolicyWire `json:"guard,omitempty"`
     // Tier and ResetAt let that sheet say something true about the limit
     // without the app hardcoding numbers that change server-side.
     Tier    string `json:"tier,omitempty"`
@@ -3463,7 +3465,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     replay, finishSingleFlight, releaseSingleFlight := chatGPTBufferedSingleFlight(r.Context(), deviceID, req.StreamID, callType, !overhead)
     if replay != "" {
         log.Printf("↩️ ChatGPT repeat (buffered): device=%s — replaying, no second model call", deviceID)
-        json.NewEncoder(w).Encode(ChatGPTProxyResponse{Success: true, Content: replay})
+        json.NewEncoder(w).Encode(ChatGPTProxyResponse{Success: true, Content: replay, Guard: serverGuardPolicy})
         return
     }
     defer releaseSingleFlight()
@@ -3473,7 +3475,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     if claimAuditKilled(claimAuditOff, callType, req.CallType) {
         recordClaimAuditOff(req.Model)
         finishSingleFlight(claimAuditOffReply)
-        json.NewEncoder(w).Encode(ChatGPTProxyResponse{Success: true, Content: claimAuditOffReply})
+        json.NewEncoder(w).Encode(ChatGPTProxyResponse{Success: true, Content: claimAuditOffReply, Guard: serverGuardPolicy})
         return
     }
 
@@ -3753,6 +3755,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     json.NewEncoder(w).Encode(ChatGPTProxyResponse{
         Success: true,
         Content: content,
+        Guard:   serverGuardPolicy,
     })
 }
 
