@@ -167,13 +167,19 @@ func TestVoiceTicket(t *testing.T) {
 	// A299 (29.11.2026): no refusal on an in-astrology question; the medical
 	// ban covers diagnoses, treatment and death only — never "medical" as a topic.
 	for _, must := range []string{"never a refusal", "child's sex", "probability in words",
-		"IS the grounding", "trust the doctors INSTEAD", "never diagnose an illness", "Never predict death"} {
+		"IS the grounding", "trust the doctors INSTEAD", "longevity and death", "maraka periods",
+		"never advise stopping a prescribed treatment", "get urgent help, then give the reading"} {
 		if !strings.Contains(voiceHardRules, must) {
 			t.Errorf("voiceHardRules lost %q", must)
 		}
 	}
-	if strings.Contains(voiceHardRules, "never give medical") {
-		t.Error("voiceHardRules still bans \"medical\" as a topic — the A299 refusal cause")
+	// Owner 29.11 14:50: no topic is banned outright — no blanket medical,
+	// death, diagnosis, legal or financial prohibitions.
+	for _, banned := range []string{"never give medical", "Never predict death", "never diagnose",
+		"never prescribe", "legal or financial"} {
+		if strings.Contains(voiceHardRules, banned) {
+			t.Errorf("voiceHardRules still has the blanket ban %q", banned)
+		}
 	}
 	if strings.Contains(voiceHardRules, "say so plainly") || strings.Contains(voiceHardRules, "strictly on the chart data") {
 		t.Fatal("the refusal wording is gone")
