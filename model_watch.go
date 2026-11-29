@@ -461,6 +461,12 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		problemKind = "json"
 	case c.tag == "claim_audit" && jsonOK == 1 && items == 0:
 		problemKind = "no_claims"
+	case c.tag == "highlights" && jsonOK == 1 && vbShown == 0 && pt >= modelWatchHighlightsShort:
+		// A long reading with no card at all — the «без единой карточки»
+		// alarm must come with its sample (owner 28.11 16:19 «сразу пришлёт
+		// образцы»; coordinator 29.11 04:07). Short inputs stay out, as in
+		// the alarm itself.
+		problemKind = "no_cards"
 	}
 	problem := problemKind != ""
 	pattern, kind := prefix+"[0-9]*.json", "sample"
