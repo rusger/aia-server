@@ -62,6 +62,22 @@ def test_waits_for_batch_then_runs():
         assert rc == 0 and calls == ["--apply --days 30"] and time.time() - t >= 0.5, calls
 
 
+def test_log_lines_also_go_to_stdout_for_launchd():
+    """A88 29.11: launchd-лог пуст — всё, что пишется в лог, дублируется в stdout; код архиватора не теряется в tee."""
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        fake = tmp / "fake.sh"
+        fake.write_text('#!/bin/bash\necho "ИТОГ: тест $*"\nexit 3\n')
+        fake.chmod(0o755)
+        env = dict(os.environ, A88_ARCHIVER=str(fake), A88_BUSY_PATTERN="no-such-process-a88-xyz",
+                   A88_WAIT_UNTIL="23:59", A88_POLL_S="0.2", A88_LOG=str(tmp / "log"))
+        p = subprocess.run(["bash", str(SH)], env=env, timeout=30, capture_output=True, text=True)
+        assert p.returncode == 3, p
+        log = (tmp / "log").read_text()
+        assert p.stdout == log, (p.stdout, log)
+        assert "старт" in p.stdout and "ИТОГ: тест --apply --days 30" in p.stdout and "apply rc=3" in p.stdout
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

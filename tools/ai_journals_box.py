@@ -50,6 +50,10 @@ def stat(db, cutoff):
         out["tables"][t] = {"n": n, "max_id": mx, "id_sum": s, "total": total, "oldest": oldest}
     st = os.statvfs(os.path.dirname(os.path.abspath(db)))
     out["free_bytes"] = st.f_bavail * st.f_frsize
+    wal = db + "-wal"
+    out["wal_bytes"] = os.path.getsize(wal) if os.path.exists(wal) else 0
+    page = con.execute("PRAGMA page_size").fetchone()[0]
+    out["free_pages_bytes"] = con.execute("PRAGMA freelist_count").fetchone()[0] * page   # без VACUUM место — тут
     con.close()
     json.dump(out, sys.stdout)
 
