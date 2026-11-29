@@ -292,6 +292,26 @@ def test_check_volume_uses_that_volumes_tool():
         aj.subprocess.run, Path.mkdir = real_run, real_mkdir
 
 
+def test_summary_line_for_launchd():
+    """A88 29.11: launchd-лог был пуст — итог прогона одной строкой в stdout (удалено, архив, размеры до/после)."""
+    import contextlib
+    import io
+    with tempfile.TemporaryDirectory() as d:
+        db, arc = Path(d) / "a.db", Path(d) / "arc"
+        make_db(db)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert aj.main(["--apply", "--local-db", str(db), "--archive-dir", str(arc), "--remote", ""]) == 0
+        line = [x for x in out.getvalue().splitlines() if x.startswith("ИТОГ:")]
+        assert len(line) == 1, out.getvalue()
+        assert "ai_arbiter_events удалено 3 →" in line[0] and "ai_guard_corpus удалено 3 →" in line[0], line
+        assert "без облака" in line[0] and "свободных страниц внутри" in line[0] and "МиБ" in line[0], line
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert aj.main(["--apply", "--local-db", str(db), "--archive-dir", str(arc), "--remote", ""]) == 0
+        assert "ИТОГ: нечего архивировать" in out.getvalue(), out.getvalue()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

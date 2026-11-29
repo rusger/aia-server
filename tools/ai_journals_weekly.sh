@@ -12,7 +12,7 @@ UNTIL=${A88_WAIT_UNTIL:-04:00}
 POLL=${A88_POLL_S:-60}
 VAC=0; [ "${1:-}" = "--vacuum" ] && VAC=1
 mkdir -p "$(dirname "$LOG")"
-log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$LOG"; }   # stdout — в launchd-лог (коорд. 29.11)
 log "старт (vacuum=$VAC)"
 while pgrep -f "$BUSY" >/dev/null; do
   if [[ "$(date +%H:%M)" > "$UNTIL" || "$(date +%H:%M)" == "$UNTIL" ]]; then
@@ -21,10 +21,10 @@ while pgrep -f "$BUSY" >/dev/null; do
   fi
   sleep "$POLL"
 done
-$ARCH --apply --days 30 </dev/null >> "$LOG" 2>&1; rc=$?
+$ARCH --apply --days 30 </dev/null 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
 log "apply rc=$rc"
 if [ $rc -eq 0 ] && [ $VAC -eq 1 ]; then
-  $ARCH --vacuum </dev/null >> "$LOG" 2>&1; rc=$?
+  $ARCH --vacuum </dev/null 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
   log "vacuum rc=$rc"
 fi
 exit $rc

@@ -126,7 +126,19 @@ def cloud_copy(path: Path, remote: str) -> None:
         raise Stop(f"STOP: rclone cryptcheck {dest} failed: {p.stderr.strip()[-500:]}")
 
 
-def archive_table(box: Box, table: str, st: dict, cutoff: str, archive: Path, remote: str) -> None:
+def mib(b: int) -> str:
+    return f"{b / 2**20:.0f}"
+
+
+def summary(before: dict, after: dict, done: list[str]) -> str:
+    """Одна строка итога прогона — для launchd-лога обёртки (A88, коорд. 29.11)."""
+    sizes = (f"база {mib(before['db_bytes'])}→{mib(after['db_bytes'])} МиБ, свободных страниц внутри "
+             f"{mib(before.get('free_pages_bytes', 0))}→{mib(after.get('free_pages_bytes', 0))} МиБ, на томе свободно "
+             f"{mib(before['free_bytes'])}→{mib(after['free_bytes'])} МиБ")
+    return f"ИТОГ: {'; '.join(done)}; {sizes}" if done else f"ИТОГ: нечего архивировать (старше границы 0 строк); {sizes}"
+
+
+def archive_table(box: Box, table: str, st: dict, cutoff: str, archive: Path, remote: str) -> str:
     name = f"{table}-before-{cutoff[:10]}.jsonl.gz"
     path = archive / name
     if path.exists():
@@ -151,13 +163,16 @@ def archive_table(box: Box, table: str, st: dict, cutoff: str, archive: Path, re
         print(f"{table}: archived {st['n']} rows → {path} ({path.stat().st_size} B)")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     (archive / (name + ".sha256")).write_text(f"{digest}  {name}\n")
+    cloud = "без облака"
     if remote:
         cloud_copy(path, remote)
         print(f"{table}: copied to {remote}/{name}")
+        cloud = f"облако {remote} (cryptcheck пройден)"
     p = box.run("delete", box.db, table, cutoff, str(st["max_id"]), str(st["n"]), str(st["id_sum"]))
     if p.returncode != 0:
         raise Stop(f"STOP: delete {table}: {p.stderr.decode().strip()}")
     print(f"{table}: {p.stdout.decode().strip()}")
+    return f"{table} удалено {st['n']} → {path}, {cloud}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -197,10 +212,11 @@ def main(argv: list[str] | None = None) -> int:
     todo = {t: s for t, s in st["tables"].items() if s["n"] > 0}
     if not todo:
         print("nothing older than cutoff")
+        print(summary(st, st, []))
         return 0
     check_volume(a.archive_dir)
-    for t, s in todo.items():
-        archive_table(box, t, s, cutoff, a.archive_dir, a.remote)
+    done = [archive_table(box, t, s, cutoff, a.archive_dir, a.remote) for t, s in todo.items()]
+    print(summary(st, box.json("stat", box.db, cutoff), done))
     return 0
 
 
