@@ -3693,6 +3693,8 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     meta.FinishReason, _ = firstChoice["finish_reason"].(string)
     // A270: give the app's validator a position twin for every sign it would
     // otherwise skip (claim_audit_split.go). Fail-open; any model.
+    // The shadow row keeps the model's own claim list, before any twins.
+    claimAuditModelReply := content
     if claimAuditSplit && isClaimAuditCall(callType, req.CallType) {
         modelReply := content
         var added int
@@ -3736,7 +3738,7 @@ func chatGPTProxy(w http.ResponseWriter, r *http.Request) {
     if claimAuditShadowed(claimAuditShadow, claimAuditOff, callType, req.CallType) {
         recordClaimAuditShadow(claimAuditShadowRow{answerID: req.AnswerID, clientModel: req.Model, upstreamModel: upstreamModel,
             finishReason: meta.FinishReason, promptTokens: promptTokens, completionTokens: completionTokens,
-            input: lastUserMessage(req.Messages), reply: content})
+            input: lastUserMessage(req.Messages), reply: claimAuditModelReply})
         content = claimAuditOffReply
     }
 

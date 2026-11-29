@@ -108,7 +108,7 @@ func modelWatchShadowLine(db *sql.DB, hours int) (string, error) {
 	var first, last sql.NullString
 	var bytes sql.NullInt64
 	if err := db.QueryRow(`SELECT (SELECT count(*) FROM claim_audit_shadow WHERE created_at >= datetime('now', ?)),
-		count(*), min(created_at), max(created_at), sum(length(input) + length(reply)) FROM claim_audit_shadow`,
+		count(*), min(created_at), max(created_at), sum(length(CAST(input AS BLOB)) + length(CAST(reply AS BLOB))) FROM claim_audit_shadow`,
 		fmt.Sprintf("-%d hours", hours)).Scan(&n, &all, &first, &last, &bytes); err != nil || all == 0 {
 		return "", err
 	}
