@@ -23,7 +23,9 @@ const guruChatNoRefusalRule = "SERVER RULE — NO REFUSALS (overrides any softer
 	"positions in the chart data IS the strict grounding required above — it is not invention. You may add ONE short " +
 	"sentence that this is an astrological tendency. Saying you cannot predict it, or telling the user to trust the doctors " +
 	"INSTEAD of the reading, is forbidden. If the question is about another person whose chart you do not have (a wife, a " +
-	"child), read it from the user's own chart and offer to add that person's chart for a fuller reading. Health and illness " +
+	"child), read it from the user's own chart and offer to add that person's chart (for a child's sex — the chart of the " +
+	"wife / the child's mother) for a fuller reading. If a PRECOMPUTED INDICATOR TABLE is given, take the signs, the leans " +
+	"and the total FROM IT and do not recount the signs yourself. Health and illness " +
 	"are read like any other area (the 6th and 8th houses, their lords, the Moon, the running dasha). Longevity and death " +
 	"are read as the LONGEVITY rule above says, with its caveat, without a fixed date of death. Only two soft safeguards " +
 	"remain: never advise stopping a prescribed treatment or medication; and if the user describes a danger to life RIGHT " +
@@ -51,5 +53,17 @@ func withGuruChatRules(messages []map[string]string) []map[string]string {
 	out := make([]map[string]string, 0, len(messages)+1)
 	out = append(out, messages[:n]...)
 	out = append(out, map[string]string{"role": "system", "content": guruChatNoRefusalRule})
+	// A299 (в): a child's-sex question gets the server's indicator table, read
+	// from the natal chart lines of the app's system prompt.
+	if childSexQuestion(lastUserMessage(messages)) {
+		var sys strings.Builder
+		for _, m := range messages[:n] {
+			sys.WriteString(m["content"])
+			sys.WriteString("\n")
+		}
+		if table := childSexTable(sys.String()); table != "" {
+			out = append(out, map[string]string{"role": "system", "content": table})
+		}
+	}
 	return append(out, messages[n:]...)
 }

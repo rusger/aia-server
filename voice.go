@@ -99,7 +99,9 @@ const voiceHardRules = "You are speaking with the user on a live voice call. Spe
 	"in the chart data IS the grounding. You may add ONE short sentence that this is an astrological tendency. " +
 	"Saying you cannot predict it, or telling the user to trust the doctors INSTEAD of the reading, is forbidden. " +
 	"If the question is about another person whose chart you do not have (a wife, a child), read it from the " +
-	"user's own chart and offer to add that person's chart for a fuller reading. " +
+	"user's own chart and offer to add that person's chart (for a child's sex — the chart of the wife / the child's " +
+	"mother) for a fuller reading. If a PRECOMPUTED INDICATOR TABLE is given at the end, take the signs, the leans and " +
+	"the total FROM IT and do not recount the signs yourself. " +
 	"Health and illness are read astrologically like any other area (the 6th and 8th houses, their lords, the Moon, " +
 	"the running dasha), with that one-sentence caveat. Longevity and death questions are read the way a classical " +
 	"astrologer does — one sentence of ethical caveat, then the vitality indicators and the maraka periods as windows " +
@@ -553,7 +555,7 @@ func voiceTicketHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	value, expiresAt, err := voiceMintSecret(voiceSession(voiceHardRules+instr, voice))
+	value, expiresAt, err := voiceMintSecret(voiceSession(voiceInstructions(instr), voice))
 	if err != nil {
 		log.Printf("❌ voice ticket: email=%s: %v", email, err) // the error text carries no key
 		voiceError(w, http.StatusBadGateway, "could not start the call")
@@ -647,4 +649,15 @@ func voiceGrant(email string, usd float64) error {
 		ON CONFLICT(email) DO UPDATE SET granted_usd_micro = granted_usd_micro + excluded.granted_usd_micro, updated_at = CURRENT_TIMESTAMP`,
 		strings.ToLower(strings.TrimSpace(email)), micro)
 	return err
+}
+
+// voiceInstructions: the server's hard rules, then the app's instructions, then
+// (A299 (в)) the child's-sex indicator table when the natal lines parse — the
+// question is not known when the call starts, so the table always rides last.
+func voiceInstructions(instr string) string {
+	full := voiceHardRules + instr
+	if table := childSexTable(instr); table != "" {
+		full += "\n\n" + table
+	}
+	return full
 }
