@@ -661,3 +661,38 @@ func TestModelWatchLongHighlightsNoCardsIsProblemSample(t *testing.T) {
 		}
 	}
 }
+
+// A270 30.11.2026: an analysed empty reply stays in the denominator but no
+// longer feeds the alarm; a new one does.
+func TestModelWatchZeroClaimsAcknowledged(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	saved := modelWatchZeroAck
+	t.Cleanup(func() { modelWatchZeroAck = saved })
+	modelWatchZeroAck = map[int64]string{900001: "known"}
+	analyticsDB.Exec(`INSERT INTO model_watch_events (created_at, tag, client_model, upstream_model, status)
+		VALUES (datetime('now','-3 hours'),'claim_audit','gpt-4o-mini','gpt-6-luna','ok')`)
+	add := func(id int64, model, age string, pt, ct int) {
+		if _, err := analyticsDB.Exec(`INSERT INTO api_calls (id, device_id, call_type, model, created_at, prompt_tokens, completion_tokens)
+			VALUES (?, 'd','claim_audit',?,datetime('now',?),?,?)`, id, model, age, pt, ct); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := int64(0); i < 50; i++ {
+		add(100+i, "gpt-4o-mini", "-2 days", 2500, 600)
+	}
+	add(900001, "gpt-6-luna", "-1 hours", 5904, 7) // acknowledged
+	for i := int64(0); i < 9; i++ {
+		add(900100+i, "gpt-6-luna", "-1 hours", 2500, 1500)
+	}
+	line, alarm, err := modelWatchZeroClaimsLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
+	if err != nil || alarm != "" || !strings.Contains(line, "после 0 из 10 (0.0 %)") ||
+		!strings.Contains(line, "разобраны вручную и не в счёт: 1") {
+		t.Fatalf("acknowledged case must not alarm: alarm=%q err=%v\n%s", alarm, err, line)
+	}
+	add(900200, "gpt-6-luna", "-1 hours", 3000, 7) // a NEW empty reply
+	line, alarm, _ = modelWatchZeroClaimsLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
+	if alarm == "" || !strings.Contains(line, "после 1 из 11") {
+		t.Fatalf("a new empty reply must alarm: alarm=%q\n%s", alarm, line)
+	}
+}
