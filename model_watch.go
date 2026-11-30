@@ -810,14 +810,38 @@ func modelWatchSwitchedAt(db *sql.DB, tag, client, upstream string) (string, boo
 // replies among long inputs passes the usual fail limit of the old share.
 const modelWatchLongInput = 2000
 
+// modelWatchZeroAck: empty claim_audit replies (api_calls.id) already
+// analysed by hand — they stay in the denominator but no longer count toward
+// the alarm, so the alarm (and the owner's expectation check) fires again
+// only on a NEW case (coordinator 30.11.2026 09:20, owner «Да ок»: keep
+// collecting cases). Add an id here only with its analysis.
+var modelWatchZeroAck = map[int64]string{
+	1232945: "30.11 01:02 UTC, zh planet reading, a real miss (model_watch_events 336); probe repeat 08:05 UTC returned claims",
+	1237393: "30.11 07:59 UTC, ar transactional-analysis text without any planet/house — an empty list is correct (model_watch_events 423)",
+}
+
+// modelWatchZeroAckSQL: the «AND id NOT IN (…)» guard for [modelWatchZeroAck].
+func modelWatchZeroAckSQL() string {
+	if len(modelWatchZeroAck) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(modelWatchZeroAck))
+	for id := range modelWatchZeroAck {
+		ids = append(ids, strconv.FormatInt(id, 10))
+	}
+	sort.Strings(ids)
+	return " AND id NOT IN (" + strings.Join(ids, ",") + ")"
+}
+
 func modelWatchZeroClaimsLine(db *sql.DB, client, upstream string, hours int) (string, string, error) {
 	sw, ok, err := modelWatchSwitchedAt(db, "claim_audit", client, upstream)
 	if err != nil || !ok {
 		return "", "", err
 	}
 	count := func(model, where string, args ...interface{}) (tiny, all, longTiny, long int, err error) {
-		q := `SELECT coalesce(sum(completion_tokens < 20), 0), count(*),
-			coalesce(sum(completion_tokens < 20 AND prompt_tokens >= ?), 0), coalesce(sum(prompt_tokens >= ?), 0)
+		ack := modelWatchZeroAckSQL()
+		q := `SELECT coalesce(sum(completion_tokens < 20` + ack + `), 0), count(*),
+			coalesce(sum(completion_tokens < 20 AND prompt_tokens >= ?` + ack + `), 0), coalesce(sum(prompt_tokens >= ?), 0)
 			FROM api_calls WHERE call_type = 'claim_audit' AND model = ? AND ` + where
 		err = db.QueryRow(q, append([]interface{}{modelWatchLongInput, modelWatchLongInput, model}, args...)...).
 			Scan(&tiny, &all, &longTiny, &long)
@@ -842,6 +866,9 @@ func modelWatchZeroClaimsLine(db *sql.DB, client, upstream string, hours int) (s
 		"         из них при входе ≥ %d токенов: до %d из %d (%.1f %%), %s %d из %d (%.1f %%)\n",
 		bt, ba, pct(bt, ba), after, at, aa, pct(at, aa),
 		modelWatchLongInput, blt, bl, pct(blt, bl), after, alt, al, pct(alt, al))
+	if len(modelWatchZeroAck) > 0 {
+		line += fmt.Sprintf("         разобраны вручную и не в счёт: %d (modelWatchZeroAck)\n", len(modelWatchZeroAck))
+	}
 	limit := pct(blt, bl) * modelWatchFailMultiple
 	if limit < modelWatchFailFloor*100 {
 		limit = modelWatchFailFloor * 100
