@@ -85,6 +85,21 @@ chmod +x admin_cli
 echo "✓ Admin CLI built: ./admin_cli"
 echo ""
 
+# A238 (30.11.2026, owner ok via coordinator): on the box (Linux) the Go build cache grew ~400 MiB per deploy on the
+# 38 GB root and nothing cleaned it. Both binaries are built by now, so drop the cache; the next build just compiles
+# from scratch. Module cache (~/go/pkg/mod) is untouched. Never on the Mac: gates and tests there rely on the cache.
+# A failed clean only warns — the build already succeeded.
+if [ "$(uname -s)" = "Linux" ]; then
+    GOCACHE_DIR="$(go env GOCACHE)"
+    echo "🧹 Cleaning Go build cache ($GOCACHE_DIR, $(du -sm "$GOCACHE_DIR" 2>/dev/null | cut -f1) MiB)..."
+    if go clean -cache; then
+        echo "✓ Go build cache cleaned ($(du -sm "$GOCACHE_DIR" 2>/dev/null | cut -f1) MiB left)"
+    else
+        echo "⚠️  WARNING: go clean -cache failed — build is fine, cache left as is"
+    fi
+    echo ""
+fi
+
 echo "================================"
 echo "  Build Complete!"
 echo "================================"
