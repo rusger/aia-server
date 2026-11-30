@@ -63,6 +63,13 @@ if [ ! -d "$APP_DIR" ] || [ ! -x "$DART" ] || [ ! -x "$FLUTTER" ]; then
     echo "⚠️  WARNING: $APP_DIR or $DART / $FLUTTER missing — yoga CLI not built; chart-facts uses the Go yoga subset"
 else
     YOGA_OUT="$(pwd)/yoga_cli"
+    # A314 (30.11.2026): on the box `flutter pub get` below rewrites pubspec.lock and analysis_options.yaml in the
+    # app checkout, and the next pull --ff-only then refuses (the checkout sat 692 commits behind since 14.10).
+    # Both are pub get by-products there, so reset them before pulling. Linux (the box) only: on the Mac they may be
+    # real edits.
+    if [ "$(uname -s)" = "Linux" ] && ! git -C "$APP_DIR" checkout -- pubspec.lock analysis_options.yaml; then
+        echo "⚠️  WARNING: could not reset pubspec.lock/analysis_options.yaml in $APP_DIR — pull may fail"
+    fi
     if ! git -C "$APP_DIR" pull --ff-only; then
         echo "⚠️  WARNING: git pull in $APP_DIR failed — compiling the checkout as it is"
     fi
