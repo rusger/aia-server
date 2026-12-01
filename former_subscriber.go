@@ -40,6 +40,8 @@ var formerSubscriberStores = []string{"apple", "google", "yookassa"}
 var formerSubscriberRoutes = []string{
 	"/api/chatgpt",
 	"/api/chatgpt-stream",
+	"/api/chatgpt/parts",        // A45: joined parts → chatGPTProxy
+	"/api/chatgpt-stream/parts", // A45: joined parts → chatGPTStreamProxy
 	"/api/ai/arbiter",
 	"/api/speech/stt",
 	"/api/speech/tts",
