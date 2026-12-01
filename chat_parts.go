@@ -79,15 +79,29 @@ func (s *chatPartStore) put(identity, id string, idx, total int, data []byte) (i
 	key := identity + "\x00" + id
 	u := s.uploads[key]
 	if u == nil {
+		// A finished upload stays until the TTL (a lost finish response may
+		// be repeated), but it must not block the user's next message: at the
+		// cap the oldest COMPLETE upload of this user makes room. Only
+		// chatPartsPerIdentity uploads still missing parts give 429.
 		n := 0
+		oldKey := ""
+		var oldest *chatUpload
 		prefix := identity + "\x00"
-		for k := range s.uploads {
-			if strings.HasPrefix(k, prefix) {
-				n++
+		for k, o := range s.uploads {
+			if !strings.HasPrefix(k, prefix) {
+				continue
+			}
+			n++
+			if o.have == len(o.parts) && (oldest == nil || o.created.Before(oldest.created)) {
+				oldKey, oldest = k, o
 			}
 		}
 		if n >= chatPartsPerIdentity {
-			return http.StatusTooManyRequests, "too many uploads in flight"
+			if oldest == nil {
+				return http.StatusTooManyRequests, "too many uploads in flight"
+			}
+			s.bytes -= oldest.bytes
+			delete(s.uploads, oldKey)
 		}
 		u = &chatUpload{parts: make([][]byte, total), created: now}
 		s.uploads[key] = u
