@@ -47,6 +47,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -157,6 +158,7 @@ type radioLibTrack struct {
 	Tags       radioLibTags `json:"tags"`
 	ValidUntil *string      `json:"valid_until"` // YYYY-MM-DD, null = evergreen
 	Dur        float64      `json:"dur"`
+	Voice      string       `json:"voice"` // Kokoro voice(s) of the line, "af_heart" / "am_michael" / "a+b" (radio_library.py)
 }
 
 // radioLib is lib/index.json with tracks sorted by key.
@@ -301,6 +303,7 @@ type radioItem struct {
 	span    float64 // time on the timeline (a catalog insert in the listener's language may be longer than en)
 	station string  // music under this item
 	pause   float64 // > 0: silence before the next item of the rubric (instead of the lead/speech gap)
+	voice   string  // library lines: the Kokoro voice (picks the birthday greeting's voice, A332)
 }
 
 type radioMusicTrack struct {
@@ -357,6 +360,7 @@ type radioInputs struct {
 	heard      map[string]bool                     // block ids the listener has heard: they go after the unheard ones
 	lastFirst  string                              // first block after the ident at the previous start
 	nonce      string                              // order seed salt ("" in tests: a fixed order)
+	birthday   bool                                // today (listener's date) is the birthday: greeting before every block (A332)
 }
 
 // radioBuilder accumulates rubric groups.
@@ -388,7 +392,7 @@ func (b *radioBuilder) libItem(t *radioLibTrack, kind, rubric, station string) (
 		title = radioDefaultTitles[kind]
 	}
 	return radioItem{Dur: t.Dur, span: t.Dur, Kind: kind, ID: t.Key, Title: title,
-		Src: "/radio/lib/" + t.File, Rubric: rubric, station: station}, true
+		Src: "/radio/lib/" + t.File, Rubric: rubric, station: station, voice: t.Voice}, true
 }
 
 // radioDefaultTitles: titles of untitled library lines, worded as the
@@ -633,7 +637,7 @@ func radioBlockID(rubric string, items []radioItem) string {
 	h := sha1.New()
 	for _, it := range items {
 		switch it.Kind {
-		case "lead", "lang_note", "yoga_name":
+		case "lead", "lang_note", "yoga_name", "birthday":
 			continue
 		}
 		h.Write([]byte(it.ID))
@@ -1176,8 +1180,75 @@ func buildRadioPlaylist(in radioInputs) *radioPlaylist {
 	}
 
 	b.order()
+	b.birthdayGreet()
 	b.layout(pl)
 	return pl
+}
+
+// Birthday greeting (A332, owner 01.12.2026 23:53: «каждый раз прежде чем начинается речь какая-то если это день
+// рождения пользователя … мы его поздравляем … на его языке»): catalog slugs birthday_f / birthday_m, one phrase per
+// language («Радио Astrolytix поздравляет вас с днём рождения…»), female nova / male onyx, en on Kokoro.
+const (
+	radioBirthdayF     = "birthday_f"
+	radioBirthdayM     = "birthday_m"
+	radioBirthdayTitle = "Happy birthday"
+)
+
+// birthdayGreet puts the greeting before every block (ident, each portion, closing) when in.birthday: the voice
+// follows the block's first line (a male Kokoro voice → birthday_m, anything else → birthday_f; the other slug
+// when one is missing), 1 s before the block. The block id and the order stay as they were.
+func (b *radioBuilder) birthdayGreet() {
+	if !b.in.birthday {
+		return
+	}
+	for gi, g := range b.groups {
+		if len(g) == 0 {
+			continue
+		}
+		want, other := radioBirthdayF, radioBirthdayM
+		if strings.HasPrefix(g[0].voice, "am_") || strings.HasPrefix(g[0].voice, "bm_") {
+			want, other = other, want
+		}
+		it, ok := b.catItem(want, radioBirthdayTitle, g[0].Rubric, g[0].station)
+		if !ok {
+			if it, ok = b.catItem(other, radioBirthdayTitle, g[0].Rubric, g[0].station); !ok {
+				log.Printf("radio-you: birthday greeting not in the catalog (%s)", b.in.lang)
+				return
+			}
+		}
+		it.Kind, it.ID, it.Block, it.pause = "birthday", "birthday_"+b.in.lang+"_"+it.Cat, g[0].Block, radioNoteGap
+		b.groups[gi] = append([]radioItem{it}, g...)
+	}
+}
+
+// radioIsBirthday: today (the listener's calendar date) has the month and day of birth; a 29 February birth is
+// celebrated on 28 February in a common year.
+func radioIsBirthday(birth *time.Time, today time.Time) bool {
+	if birth == nil {
+		return false
+	}
+	m, d := birth.Month(), birth.Day()
+	if m == time.February && d == 29 && !radioLeapYear(today.Year()) {
+		d = 28
+	}
+	return today.Month() == m && today.Day() == d
+}
+
+func radioLeapYear(y int) bool { return y%4 == 0 && (y%100 != 0 || y%400 == 0) }
+
+// radioListenerToday: the request's at (the app's own date) when given, else now shifted by the request's UTC
+// offset in hours (the profile's zone, as calculateChart takes it); a missing or bad offset counts as UTC.
+func radioListenerToday(now time.Time, at, tz string) time.Time {
+	if at != "" {
+		if d, err := time.Parse("2006-01-02", at); err == nil {
+			return d
+		}
+	}
+	off := 0.0
+	if v, err := strconv.ParseFloat(strings.TrimSpace(tz), 64); err == nil && v >= -12 && v <= 14 {
+		off = v
+	}
+	return now.UTC().Add(time.Duration(off * float64(time.Hour)))
 }
 
 // layout sets start times (10 s between speech, 2 s after a lead, 1 s after
@@ -1617,7 +1688,8 @@ func (s *radioService) serve(w http.ResponseWriter, req *radioYourChartRequest, 
 
 	pl := buildRadioPlaylist(radioInputs{facts: facts, extraYogas: req.Yogas, birth: birth, lang: lang, at: at,
 		lib: libV.(*radioLib), cat: catV.(*radioCat), schedule: schedule, loops: loops,
-		heard: heard, lastFirst: req.LastFirst, nonce: nonce})
+		heard: heard, lastFirst: req.LastFirst, nonce: nonce,
+		birthday: radioIsBirthday(birth, radioListenerToday(s.now(), req.At, req.Timezone))})
 	if len(pl.missingMusic) > 0 {
 		log.Printf("radio-you: no music bed for stations %v on %s %s", pl.missingMusic, day, who)
 	}
