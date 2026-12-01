@@ -10052,7 +10052,7 @@ func main() {
     router.HandleFunc("/api/chatgpt-stream", jwtAuthMiddleware(formerSubscriberGate(chatGPTStreamProxy))).Methods("POST")
     // A45 (01.12.2026): a large chat body in ≤3 KB parts for networks that stall
     // after 4 KB; the joined body goes to the unchanged handlers (chat_parts.go).
-    router.HandleFunc("/api/chatgpt-parts", jwtAuthMiddleware(formerSubscriberGate(chatGPTPartUpload))).Methods("POST")
+    router.HandleFunc("/api/chatgpt-parts", jwtAuthMiddleware(chatGPTPartUpload)).Methods("POST") // only stores bytes; the gate is on the finish routes
     router.HandleFunc("/api/chatgpt-stream/parts", jwtAuthMiddleware(formerSubscriberGate(chatGPTPartsFinish(chatGPTStreamProxy)))).Methods("POST")
     router.HandleFunc("/api/chatgpt/parts", jwtAuthMiddleware(formerSubscriberGate(chatGPTPartsFinish(chatGPTProxy)))).Methods("POST")
     // resume replays a buffer — no model call, so no formerSubscriberGate (the
