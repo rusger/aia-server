@@ -201,3 +201,31 @@ func TestChatPartsMaxCountCoversMaxBody(t *testing.T) {
 		t.Fatalf("%d parts × %d B < %d", chatPartsMaxCount, chatPartMaxBytes, aiRequestMaxBytes)
 	}
 }
+
+// A45 r-fix: finished uploads stay repeatable until the TTL but never block
+// the user's next message; only uploads still missing parts count to 429.
+func TestChatPartsCompleteUploadsDoNotBlockNext(t *testing.T) {
+	now := freshChatParts(t)
+	var c captured
+	for i := 0; i < chatPartsPerIdentity+3; i++ {
+		*now = now.Add(time.Second)
+		id := "upload_msg" + strconv.Itoa(i)
+		if w := putPart(t, "a@x", id, 0, 1, []byte("{}")); w.Code != 200 {
+			t.Fatalf("message %d: %d %s", i, w.Code, w.Body)
+		}
+		if w := finish(t, c.handler, "a@x", `{"upload_id":"`+id+`"}`); w.Code != 200 {
+			t.Fatalf("finish %d: %d", i, w.Code)
+		}
+	}
+	if len(chatParts.uploads) != chatPartsPerIdentity || chatParts.bytes != 2*chatPartsPerIdentity {
+		t.Fatalf("kept %d uploads, %d bytes", len(chatParts.uploads), chatParts.bytes)
+	}
+	// the newest finished upload is still repeatable; the oldest made room
+	last := "upload_msg" + strconv.Itoa(chatPartsPerIdentity+2)
+	if w := finish(t, c.handler, "a@x", `{"upload_id":"`+last+`"}`); w.Code != 200 {
+		t.Fatalf("repeat newest: %d", w.Code)
+	}
+	if w := finish(t, c.handler, "a@x", `{"upload_id":"upload_msg0"}`); w.Code != http.StatusNotFound {
+		t.Fatalf("oldest should be evicted: %d", w.Code)
+	}
+}
