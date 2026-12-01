@@ -44,14 +44,18 @@ var modelWatchOld = map[string]bool{"gpt-4o-mini": true, "gpt-4.1-mini": true, "
 var modelWatchTags = map[string]bool{"claim_audit": true, "highlights": true, "marathon_report": true}
 
 const (
-	modelWatchSamples      = 3
-	modelWatchProblemCap   = 20      // problem replies kept per (tag, upstream model)
-	modelWatchDirCapBytes  = 2 << 20 // the whole sample directory (coordinator 28.11: ≤ 2 MB)
-	modelWatchInputBytes   = 65536
-	modelWatchReplyBytes   = 32768
-	modelWatchKeepDays     = 14
-	modelWatchMinCalls     = 5    // fewer calls than this → ratios are not judged
-	modelWatchMinVerbatim  = 10   // sentences per side before the verbatim share is judged
+	modelWatchSamples     = 3
+	modelWatchProblemCap  = 20      // problem replies kept per (tag, upstream model)
+	modelWatchDirCapBytes = 2 << 20 // the whole sample directory (coordinator 28.11: ≤ 2 MB)
+	modelWatchInputBytes  = 65536
+	modelWatchReplyBytes  = 32768
+	modelWatchKeepDays    = 14
+	modelWatchMinCalls    = 5  // fewer calls than this → ratios are not judged
+	modelWatchMinVerbatim = 10 // sentences per side before the verbatim share is judged
+	// modelWatchVerbatimDrop: the verbatim share alarms only when it fell by at
+	// least this much (2 p.p., the same 2 % as modelWatchFailFloor). A strict
+	// "lower" raised 98 % vs 98 % (coordinator 01.12.2026 12:40, A270).
+	modelWatchVerbatimDrop = 0.02
 	modelWatchRatioLimit   = 1.5  // items per reply moved more than this → alarm
 	modelWatchFailFloor    = 0.02 // failure shares under 2 % never alarm
 	modelWatchFailMultiple = 2.0
@@ -607,6 +611,12 @@ func (s modelWatchStats) okCalls() int { return s.calls - s.fails }
 
 // modelWatchAlarms compares the replacement (after) with the old model
 // (before) for one tag; returns human-readable alarm reasons.
+// modelWatchVerbatimFell: the verbatim share went from base to now down by
+// at least modelWatchVerbatimDrop (1e-9 absorbs float error at exactly 2 p.p.).
+func modelWatchVerbatimFell(base, now float64) bool {
+	return base-now >= modelWatchVerbatimDrop-1e-9
+}
+
 func modelWatchAlarms(before, after modelWatchStats) []string {
 	var out []string
 	if after.calls < modelWatchMinCalls {
@@ -635,12 +645,12 @@ func modelWatchAlarms(before, after modelWatchStats) []string {
 		}
 	}
 	// Highlights: the app shows only sentences found verbatim. Alarm when the
-	// replacement's verbatim share is lower than the old model's (coordinator
-	// 28.11 17:02), judged from modelWatchMinVerbatim sentences on each side;
+	// replacement's verbatim share fell by modelWatchVerbatimDrop or more
+	// against the old model's (coordinator 28.11 17:02, tolerance 01.12), judged from modelWatchMinVerbatim sentences on each side;
 	// and when more readings end with no cards at all than before (2 % floor).
 	if before.vbChecked >= modelWatchMinVerbatim && after.vbChecked >= modelWatchMinVerbatim {
 		b, a := float64(before.vbFound)/float64(before.vbChecked), float64(after.vbFound)/float64(after.vbChecked)
-		if a < b {
+		if modelWatchVerbatimFell(b, a) {
 			out = append(out, fmt.Sprintf("дословных предложений highlights %.0f %% (было %.0f %%)", a*100, b*100))
 		}
 	}
@@ -1200,7 +1210,7 @@ func modelWatchReport(db *sql.DB, hours int) (string, bool, error) {
 				fb := float64(first.vbFound) / float64(first.vbChecked)
 				fa := float64(a.vbFound) / float64(a.vbChecked)
 				fmt.Fprintf(&sb, "  дословность против первых суток новой модели: %.0f %% (первые сутки %.0f %%)\n", fa*100, fb*100)
-				if fa < fb {
+				if modelWatchVerbatimFell(fb, fa) {
 					alarm = true
 					fmt.Fprintf(&sb, "ТРЕВОГА A270 %s: дословных предложений highlights %.0f %% (первые сутки новой модели %.0f %%)\n", k.tag, fa*100, fb*100)
 				}
