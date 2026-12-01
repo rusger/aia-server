@@ -269,6 +269,16 @@ func TestModelWatchVerbatimAlarms(t *testing.T) {
 	if a := strings.Join(modelWatchAlarms(base, worse), ";"); !strings.Contains(a, "дословных предложений") {
 		t.Fatalf("lower verbatim share must alarm: %q", a)
 	}
+	slight := base
+	slight.vbFound = 94 // 1 p.p. down: under the tolerance
+	if a := modelWatchAlarms(base, slight); len(a) != 0 {
+		t.Fatalf("a 1 p.p. dip must not alarm: %v", a)
+	}
+	three := base
+	three.vbFound = 92 // 3 p.p. down
+	if a := strings.Join(modelWatchAlarms(base, three), ";"); !strings.Contains(a, "дословных предложений") {
+		t.Fatalf("a 3 p.p. drop must alarm: %q", a)
+	}
 	blank := base
 	blank.vbZero = 2 // 10 % of readings with no cards, before 0 %
 	if a := strings.Join(modelWatchAlarms(base, blank), ";"); !strings.Contains(a, "без единой карточки") {
@@ -694,5 +704,38 @@ func TestModelWatchZeroClaimsAcknowledged(t *testing.T) {
 	line, alarm, _ = modelWatchZeroClaimsLine(analyticsDB, "gpt-4o-mini", "gpt-6-luna", 24)
 	if alarm == "" || !strings.Contains(line, "после 1 из 11") {
 		t.Fatalf("a new empty reply must alarm: alarm=%q\n%s", alarm, line)
+	}
+}
+
+func TestModelWatchVerbatimFellTolerance(t *testing.T) {
+	for _, c := range []struct {
+		base, now float64
+		want      bool
+	}{{0.98, 0.98, false}, {0.984, 0.976, false}, {0.98, 0.97, false}, {0.97, 0.95, true}, {0.98, 0.95, true}, {0.90, 0.95, false}} {
+		if got := modelWatchVerbatimFell(c.base, c.now); got != c.want {
+			t.Errorf("fell(%v, %v) = %v, want %v", c.base, c.now, got, c.want)
+		}
+	}
+}
+
+func TestModelWatchFirstDayTolerance(t *testing.T) {
+	setupModelWatchDB(t)
+	ensureModelWatchTable()
+	ins := func(age string, n, found int) {
+		for i := 0; i < n; i++ {
+			analyticsDB.Exec(`INSERT INTO model_watch_events (created_at, tag, client_model, upstream_model, status, json_ok, items, vb_checked, vb_found, vb_shown)
+				VALUES (datetime('now', ?), 'highlights','gpt-4.1-mini','gpt-6-luna','ok',1,10,100,?,3)`, age, found)
+		}
+	}
+	ins("-60 hours", 1, 98) // first day of the replacement: 98 %
+	ins("-2 hours", 1, 97)  // window 97 %: 1 p.p. down
+	text, alarm, err := modelWatchReport(analyticsDB, 24)
+	if err != nil || alarm || strings.Contains(text, "ТРЕВОГА") || !strings.Contains(text, "первые сутки 98 %") {
+		t.Fatalf("1 p.p. dip must not alarm: alarm=%v err=%v\n%s", alarm, err, text)
+	}
+	ins("-1 hours", 1, 93) // window (97+93)/200 = 95 %: 3 p.p. down
+	text, alarm, _ = modelWatchReport(analyticsDB, 24)
+	if !alarm || !strings.Contains(text, "ТРЕВОГА A270 highlights: дословных предложений highlights 95 % (первые сутки новой модели 98 %)") {
+		t.Fatalf("3 p.p. drop must alarm:\n%s", text)
 	}
 }
