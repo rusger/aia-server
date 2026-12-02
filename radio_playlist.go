@@ -1201,10 +1201,25 @@ func (b *radioBuilder) birthdayGreet() {
 	if !b.in.birthday {
 		return
 	}
+	every := radioBirthdayEvery(os.Getenv("RADIO_BIRTHDAY_EVERY"))
+	greeted, since := false, 0.0 // since: playlist seconds after the last greeting
 	for gi, g := range b.groups {
 		if len(g) == 0 {
 			continue
 		}
+		var dur float64
+		for _, x := range g {
+			d := x.span
+			if d == 0 {
+				d = x.Dur
+			}
+			dur += d
+		}
+		if greeted && (every < 0 || since < every) {
+			since += dur
+			continue
+		}
+		greeted, since = true, dur
 		want, other := radioBirthdayF, radioBirthdayM
 		if strings.HasPrefix(g[0].voice, "am_") || strings.HasPrefix(g[0].voice, "bm_") {
 			want, other = other, want
@@ -1219,6 +1234,20 @@ func (b *radioBuilder) birthdayGreet() {
 		it.Kind, it.ID, it.Block, it.pause = "birthday", "birthday_"+b.in.lang+"_"+it.Cat, g[0].Block, radioNoteGap
 		b.groups[gi] = append([]radioItem{it}, g...)
 	}
+}
+
+// radioBirthdayEvery parses RADIO_BIRTHDAY_EVERY (A332 frequency, owner decides): "" / "block" / anything unparsable →
+// 0 = before every block; "first" → -1 = only before the first block; an integer N > 0 → N minutes in seconds = before
+// the first block and then before a block once N minutes of the playlist have passed since the last greeting.
+func radioBirthdayEvery(v string) float64 {
+	v = strings.TrimSpace(strings.ToLower(v))
+	if v == "first" {
+		return -1
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return float64(n) * 60
+	}
+	return 0
 }
 
 // radioIsBirthday: today (the listener's calendar date) has the month and day of birth; a 29 February birth is

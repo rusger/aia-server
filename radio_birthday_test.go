@@ -191,3 +191,64 @@ func TestRadioListenerToday(t *testing.T) {
 		t.Errorf("at wins = %s", got)
 	}
 }
+
+func TestRadioBirthdayEvery(t *testing.T) {
+	for v, want := range map[string]float64{"": 0, "block": 0, "junk": 0, "-5": 0, "0": 0, "first": -1, " FIRST ": -1, "20": 1200} {
+		if got := radioBirthdayEvery(v); got != want {
+			t.Errorf("radioBirthdayEvery(%q) = %v, want %v", v, got, want)
+		}
+	}
+	dir := radioTestDir(t, "2026-10-13")
+	at := radioDay("2026-10-13")
+	build := func(every string) []radioItem {
+		t.Setenv("RADIO_BIRTHDAY_EVERY", every)
+		return radioBuildWith(t, dir, fixtureFacts(t), at, "ru", nil, nil, radioBirthdayOn(radioWithBirthdaySlugs(false))).Items
+	}
+	greets := func(items []radioItem) (idx []int) {
+		for i, it := range items {
+			if it.Kind == "birthday" {
+				idx = append(idx, i)
+			}
+		}
+		return idx
+	}
+	each := build("")
+	eachJ, _ := json.Marshal(each)
+	junkJ, _ := json.Marshal(build("junk"))
+	if string(eachJ) != string(junkJ) {
+		t.Fatal("an unparsable value must keep the every-block playlist")
+	}
+	all := greets(each)
+	if len(all) < 3 || all[0] != 0 {
+		t.Fatalf("every block: want ≥3 greetings opening the playlist, got %v", all)
+	}
+
+	first := build("first")
+	if g := greets(first); len(g) != 1 || g[0] != 0 {
+		t.Fatalf("first: want one greeting at 0, got %v", g)
+	}
+
+	const n = 10
+	ten := build("10")
+	g := greets(ten)
+	if g[0] != 0 || len(g) >= len(all) || len(g) < 2 {
+		t.Fatalf("10 min: want 2..%d greetings starting at 0, got %v", len(all)-1, g)
+	}
+	for k := 1; k < len(g); k++ {
+		if gap := ten[g[k]].Start - ten[g[k-1]].Start; gap < n*60 {
+			t.Errorf("greetings %d and %d only %.0f s apart (< %d min)", g[k-1], g[k], gap, n)
+		}
+	}
+	// The other items are the plain playlist in both modes.
+	strip := func(items []radioItem) (ids []string) {
+		for _, it := range items {
+			if it.Kind != "birthday" {
+				ids = append(ids, it.ID)
+			}
+		}
+		return ids
+	}
+	if a, b := strings.Join(strip(each), ","), strings.Join(strip(ten), ","); a != b {
+		t.Error("the frequency must not change the non-greeting items")
+	}
+}
