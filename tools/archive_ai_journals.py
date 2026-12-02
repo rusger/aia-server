@@ -26,7 +26,11 @@ override the destinations (tests use a temp dir and --remote '' to skip the clou
 
 Archive volume (A176, 23.11.2026, moving off the failing Elements disk): AIA_ARCHIVE_VOLUME, default /Volumes/WD3,
 same relative path aia-archive/ai-journals; rollback — AIA_ARCHIVE_VOLUME=/Volumes/Elements. Before writing, the
-volume's own status tool (~/.claude/bin/<elements|wd3|toshiba> status) must answer; an unknown /Volumes/* stops.
+volume's own status tool (~/.claude/bin/<elements|wd3|toshiba> status) must answer. A volume without a status tool
+(A117/A237, 02.12.2026: SSD) is allowed only if statfs(2) says its filesystem is native macOS (apfs/hfs — no ntfs-3g,
+no its hangs or СТОП lines) and /Volumes/<name> is itself the mount point; then a marker write probe. NTFS/FUSE, an
+unknown type, a statfs that fails or hangs, or a plain directory on the root volume — stop. Same rule as A260 in
+insta-agent scripts/radio_archive_elements.py (in production since 27.11).
 """
 from __future__ import annotations
 
@@ -49,6 +53,24 @@ ARCHIVE = ARCHIVE_VOLUME / "aia-archive" / "ai-journals"
 REMOTE = "gdrive-crypt:ai-journals"
 STATUS_TOOLS = {name: Path.home() / ".claude/bin" / name.lower() for name in ("Elements", "WD3", "Toshiba")}
 SSH = ["ssh", "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", BOX]
+NATIVE_FS = ("apfs", "hfs")
+# statfs(2) in a child process with a timeout: filesystem type and mount point without /sbin/mount (under launchd TCC
+# hides removable volumes from mount) and without hanging the job on a stuck FUSE. struct statfs layout — 64-bit
+# inodes (arm64/x86_64 macOS, sys/mount.h); copied from insta-agent scripts/radio_archive_elements.py (A260).
+FSTYPE = """
+import ctypes, sys
+class S(ctypes.Structure):
+    _fields_ = [("bsize", ctypes.c_uint32), ("iosize", ctypes.c_int32), ("blocks", ctypes.c_uint64),
+                ("bfree", ctypes.c_uint64), ("bavail", ctypes.c_uint64), ("files", ctypes.c_uint64),
+                ("ffree", ctypes.c_uint64), ("fsid", ctypes.c_int32 * 2), ("owner", ctypes.c_uint32),
+                ("type", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("subtype", ctypes.c_uint32),
+                ("fstypename", ctypes.c_char * 16), ("mntonname", ctypes.c_char * 1024),
+                ("mntfromname", ctypes.c_char * 1024), ("flags_ext", ctypes.c_uint32), ("reserved", ctypes.c_uint32 * 7)]
+s = S()
+if ctypes.CDLL(None, use_errno=True).statfs(sys.argv[1].encode(), ctypes.byref(s)) != 0:
+    sys.exit(f"statfs: errno {ctypes.get_errno()}")
+print(s.fstypename.decode(), s.mntonname.decode(), sep="\t")
+"""
 
 
 class Stop(SystemExit):
@@ -89,13 +111,52 @@ def cutoff_for(days: int, now: datetime | None = None) -> str:
     return f"{day.isoformat()} 00:00:00"   # created_at is SQLite datetime('now'): UTC 'YYYY-MM-DD HH:MM:SS'
 
 
+def vol_fs(path: Path, timeout: int = 10) -> tuple[str, str] | None:
+    """(filesystem type, mount point) of path via statfs(2); None — path unreadable or statfs hangs > timeout."""
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", FSTYPE, str(path)], capture_output=True, text=True,
+                           timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    fstype, sep, mnt = r.stdout.strip().partition("\t")
+    return (fstype, mnt) if r.returncode == 0 and sep else None
+
+
+def probe_write(archive: Path) -> None:
+    """Write, read back and remove a marker in the archive dir — the volume really takes writes."""
+    f = archive / ".probe"
+    try:
+        f.write_text("ok")
+        if f.read_text() != "ok":
+            raise Stop(f"STOP: write probe on {archive} read back wrong data")
+    except OSError as e:
+        raise Stop(f"STOP: write probe on {archive} failed: {e}")
+    finally:
+        try:
+            f.unlink()
+        except OSError:
+            pass
+
+
 def check_volume(archive: Path) -> None:
-    """Archive under /Volumes/<name>: that volume's status tool must say it answers; elsewhere (tests) — no check."""
+    """Archive under /Volumes/<name>: that volume's status tool must say it answers, or — for a volume without a
+    tool — native macOS filesystem at its own mount point plus a write probe; elsewhere (tests) — no check."""
     parts = Path(archive).parts
     if len(parts) > 2 and parts[1] == "Volumes":
         tool = STATUS_TOOLS.get(parts[2])
         if tool is None:
-            raise Stop(f"STOP: no status tool for volume /Volumes/{parts[2]} (known: {', '.join(STATUS_TOOLS)})")
+            vol = Path("/Volumes") / parts[2]
+            fs = vol_fs(vol)
+            if fs is None or fs[0] not in NATIVE_FS:
+                got = f"filesystem {fs[0]}" if fs else "statfs did not answer"
+                raise Stop(f"STOP: no status tool for volume {vol} ({got}; without a tool only "
+                           f"{'/'.join(NATIVE_FS)} is allowed; tools exist for: {', '.join(STATUS_TOOLS)})")
+            if fs[1] != str(vol):
+                raise Stop(f"STOP: {vol} is not a mount point (statfs: {fs[1]})")
+            print(f"{parts[2]}: filesystem {fs[0]}, no status tool needed — write probe decides")
+            archive.mkdir(parents=True, exist_ok=True)
+            probe_write(archive)
+            return
         p = subprocess.run([str(tool), "status"], capture_output=True, text=True)
         if p.returncode != 0 or "СТОП" in p.stdout + p.stderr or "отвечает" not in p.stdout:
             raise Stop(f"STOP: {parts[2]} not ready:\n{p.stdout}{p.stderr}")
