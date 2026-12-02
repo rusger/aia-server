@@ -312,6 +312,49 @@ def test_summary_line_for_launchd():
         assert "ИТОГ: нечего архивировать" in out.getvalue(), out.getvalue()
 
 
+def test_vol_fs_real_statfs_on_root():
+    fs = aj.vol_fs(Path("/"))
+    assert fs is not None and fs[0] in aj.NATIVE_FS and fs[1] == "/", fs   # struct layout reads real values
+    assert aj.vol_fs(Path("/Volumes/__no_such_volume__")) is None
+
+
+def test_check_volume_without_tool_native_fs_only():
+    real_fs, real_probe, real_mkdir = aj.vol_fs, aj.probe_write, Path.mkdir
+    probed = []
+    try:
+        Path.mkdir = lambda *a, **k: None
+        aj.probe_write = lambda p: probed.append(p)
+        aj.vol_fs = lambda p: ("apfs", "/Volumes/SSD")
+        aj.check_volume(Path("/Volumes/SSD/aia-archive/ai-journals"))
+        assert probed == [Path("/Volumes/SSD/aia-archive/ai-journals")], probed
+        for fs, why in ((("ntfs", "/Volumes/SSD"), "filesystem ntfs"), (("macfuse", "/Volumes/SSD"), "filesystem macfuse"),
+                        (None, "statfs did not answer"), (("apfs", "/System/Volumes/Data"), "not a mount point")):
+            aj.vol_fs = lambda p, fs=fs: fs
+            try:
+                aj.check_volume(Path("/Volumes/SSD/x"))
+                raise AssertionError(f"expected Stop for {fs}")
+            except aj.Stop as e:
+                assert why in str(e), (fs, str(e))
+        assert len(probed) == 1, probed   # no probe after a refusal
+    finally:
+        aj.vol_fs, aj.probe_write, Path.mkdir = real_fs, real_probe, real_mkdir
+
+
+def test_probe_write_leaves_no_marker_and_stops_on_readonly():
+    with tempfile.TemporaryDirectory() as d:
+        arc = Path(d)
+        aj.probe_write(arc)
+        assert list(arc.iterdir()) == []
+        arc.chmod(0o500)
+        try:
+            aj.probe_write(arc)
+            raise AssertionError("expected Stop on read-only dir")
+        except aj.Stop as e:
+            assert "write probe" in str(e)
+        finally:
+            arc.chmod(0o700)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
