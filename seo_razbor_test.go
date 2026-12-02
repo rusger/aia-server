@@ -23,7 +23,7 @@ func TestRazborDataValid(t *testing.T) {
 	for _, r := range rs {
 		slugs[r.Slug] = true
 	}
-	for _, want := range []string{"rahu-ketu", "saturn-direct-jupiter-retrograde"} {
+	for _, want := range []string{"rahu-ketu", "saturn-direct-jupiter-retrograde", "jupiter-saturn-rahu-ketu-month-by-month"} {
 		if !slugs[want] {
 			t.Errorf("seo_razbor/%s.json missing", want)
 		}
