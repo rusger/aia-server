@@ -413,6 +413,36 @@ func modelWatchVerbatim(groups [][]string, input string) (checked, found, shown 
 	return checked, found, shown
 }
 
+// modelWatchVerbatimMissing: the candidates modelWatchVerbatim counts as
+// checked but not found — same filters (first 3 groups, ≥ 20 UTF-16 units,
+// a sentence already shown is skipped), normalised as compared.
+func modelWatchVerbatimMissing(groups [][]string, input string) []string {
+	hay := modelWatchNorm(input)
+	seen := map[string]bool{}
+	missing := []string{}
+	for i, g := range groups {
+		if i >= 3 {
+			break
+		}
+		kept := 0
+		for _, c := range g {
+			n := modelWatchNorm(c)
+			if utf16Len(n) < 20 || seen[n] {
+				continue
+			}
+			if !strings.Contains(hay, n) {
+				missing = append(missing, n)
+				continue
+			}
+			if kept < modelWatchPerGroup {
+				seen[n] = true
+				kept++
+			}
+		}
+	}
+	return missing
+}
+
 func utf16Len(s string) int {
 	n := 0
 	for _, r := range s {
@@ -471,12 +501,21 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		// образцы»; coordinator 29.11 04:07). Short inputs stay out, as in
 		// the alarm itself.
 		problemKind = "no_cards"
+	case c.tag == "highlights" && jsonOK == 1 && vbFound < vbChecked:
+		// Sentences the app drops as not verbatim — the «дословных
+		// предложений» alarm must come with its samples too (A270 04.12:
+		// 96 % vs 98 % arrived with none). Own pool, so a day of misses does
+		// not eat the quota of the rarer problems above.
+		problemKind = "not_verbatim"
 	}
 	problem := problemKind != ""
 	pattern, kind := prefix+"[0-9]*.json", "sample"
 	limit := modelWatchSamples
 	if existing, _ := filepath.Glob(filepath.Join(modelWatchDir, pattern)); problem && len(existing) >= modelWatchSamples {
-		pattern, kind, limit = prefix+"problem-*.json", "problem", modelWatchProblemCap
+		pattern, kind, limit = prefix+"problem-[0-9]*.json", "problem", modelWatchProblemCap
+		if problemKind == "not_verbatim" {
+			pattern, kind = prefix+"problem-not_verbatim-*.json", "problem-not_verbatim"
+		}
 	}
 	existing, _ := filepath.Glob(filepath.Join(modelWatchDir, pattern))
 	if len(existing) >= limit {
@@ -507,10 +546,13 @@ func (c *modelWatchCall) writeSample(status, content string, jsonOK, items, vbCh
 		"usage":             c.usage,
 		"reply":             clampBytes(content, modelWatchReplyBytes),
 	}
+	if problemKind == "not_verbatim" {
+		sample["verbatim_missing"] = modelWatchVerbatimMissing(modelWatchHighlightGroups(content), c.input)
+	}
 	b, _ := json.MarshalIndent(sample, "", "  ")
 	stem := strconv.FormatInt(time.Now().UnixNano(), 10)
-	if kind == "problem" {
-		stem = "problem-" + stem
+	if kind != "sample" {
+		stem = kind + "-" + stem
 	}
 	name := filepath.Join(modelWatchDir, prefix+stem+".json")
 	if used := modelWatchDirBytes(); used+int64(len(b)) > modelWatchDirCapBytes {
