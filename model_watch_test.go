@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -737,5 +738,71 @@ func TestModelWatchFirstDayTolerance(t *testing.T) {
 	text, alarm, _ = modelWatchReport(analyticsDB, 24)
 	if !alarm || !strings.Contains(text, "ТРЕВОГА A270 highlights: дословных предложений highlights 95 % (первые сутки новой модели 98 %)") {
 		t.Fatalf("3 p.p. drop must alarm:\n%s", text)
+	}
+}
+
+// A270 04.12.2026: the «дословных предложений» alarm arrived without samples.
+// A highlights reply with a sentence the app drops as not verbatim is now a
+// problem sample of its own kind, naming the missing sentence.
+func TestModelWatchNotVerbatimIsProblemSample(t *testing.T) {
+	setupModelWatchDB(t)
+	in := "Saturn in the tenth house brings steady work. Venus in the seventh softens partnerships."
+	msgs := []map[string]string{{"role": "user", "content": in}}
+	good := `{"1":["Saturn in the tenth house brings steady work."],"2":[],"3":[]}`
+	for i := 0; i < 3; i++ {
+		modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", good, 1200, 10, 0)
+	}
+	waitRows(t, 3)
+	time.Sleep(300 * time.Millisecond)
+	bad := `{"1":["Saturn in the tenth house brings steady work.","Mars in the first house makes you bold."],"2":[],"3":[]}`
+	modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", bad, 1200, 20, 0)
+	waitRows(t, 4)
+	time.Sleep(300 * time.Millisecond)
+	nv, _ := filepath.Glob(filepath.Join(modelWatchDir, "highlights__gpt-6-luna__problem-not_verbatim-*.json"))
+	if len(nv) != 1 {
+		t.Fatalf("not_verbatim samples=%d, want 1", len(nv))
+	}
+	b, _ := os.ReadFile(nv[0])
+	var got map[string]interface{}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	miss, _ := got["verbatim_missing"].([]interface{})
+	if got["problem"] != "not_verbatim" || len(miss) != 1 || miss[0] != "Mars in the first house makes you bold." {
+		t.Fatalf("sample: problem=%v missing=%v", got["problem"], miss)
+	}
+}
+
+// Its own pool: a day of misses must not eat the quota of the rarer problems.
+func TestModelWatchNotVerbatimPoolKeepsNoCards(t *testing.T) {
+	setupModelWatchDB(t)
+	in := "Saturn in the tenth house brings steady work."
+	msgs := []map[string]string{{"role": "user", "content": in}}
+	good := `{"1":["Saturn in the tenth house brings steady work."],"2":[],"3":[]}`
+	bad := `{"1":["Saturn in the tenth house brings steady work.","Mars in the first house makes you bold."],"2":[],"3":[]}`
+	n := 0
+	for i := 0; i < 3; i++ {
+		modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", good, 1200, 10, 0)
+		n++
+		waitRows(t, n)
+		time.Sleep(50 * time.Millisecond)
+	}
+	for i := 0; i < modelWatchProblemCap+5; i++ {
+		modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", bad, 1200, 20, 0)
+		n++
+		waitRows(t, n)
+		time.Sleep(50 * time.Millisecond)
+	}
+	modelWatchStart("gpt-4.1-mini", "gpt-6-luna", "highlights", "highlights", msgs).done("ok", `{"1":[],"2":[],"3":[]}`, 1200, 13, 0)
+	n++
+	waitRows(t, n)
+	time.Sleep(300 * time.Millisecond)
+	nv, _ := filepath.Glob(filepath.Join(modelWatchDir, "highlights__gpt-6-luna__problem-not_verbatim-*.json"))
+	other, _ := filepath.Glob(filepath.Join(modelWatchDir, "highlights__gpt-6-luna__problem-[0-9]*.json"))
+	if len(nv) != modelWatchProblemCap || len(other) != 1 {
+		t.Fatalf("not_verbatim=%d (want %d) other problems=%d (want 1 no_cards)", len(nv), modelWatchProblemCap, len(other))
+	}
+	if b, _ := os.ReadFile(other[0]); !strings.Contains(string(b), `"problem": "no_cards"`) {
+		t.Fatalf("other pool sample is not no_cards:\n%s", b)
 	}
 }
